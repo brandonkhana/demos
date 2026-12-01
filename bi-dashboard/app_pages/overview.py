@@ -1,263 +1,287 @@
-"""Overview: revenue KPIs and charts that load concurrently, layout first.
-
-The main script paints the page layout right away: section headers, card
-frames and titles, and an ``st.skeleton`` sized like each card's content. It
-calls each card's ``@st.fragment(parallel=True)`` inside its skeleton, so the
-fragments load concurrently and each one's first element replaces its
-skeleton. Cached reruns update the cards in place without a skeleton.
-
-A card with its own controls (MRR by plan) must draw them inside its fragment,
-so that using them reruns only that card. It draws its frame, header, and
-skeleton itself.
-"""
-
-from utils import charts, data
-from utils.components import (
-    account_columns,
-    account_table,
-    card_header,
-    card_menu,
-    open_clicked_account,
-    section_header,
-)
-from utils.definitions import DEFINITIONS
-from utils.formatting import change, money, signed_pct, signed_pts
-
+from datetime import datetime
 import streamlit as st
+import pandas as pd
+from utils.data import (
+    fetch_all_accounts_summary,
+    fetch_daily_cpr_trend,
+    fetch_todo_queue,
+    fetch_content_queue,
+)
 
-# Each skeleton has the height of the content that replaces it, so nothing
-# moves when the data arrives.
-KPI_HEIGHT = 186
-CHART_HEIGHT = 320
-USAGE_HEIGHT = 260
-DRILLDOWN_HEIGHT = 444  # The industry and top-accounts cards
-KPIS = {
-    "arr": ("Annual recurring revenue", ":material/payments:", "area"),
-    "net_new_mrr": ("Net new MRR", ":material/trending_up:", "bar"),
-    "nrr": ("Net revenue retention", ":material/autorenew:", "line"),
-    "gross_churn": ("Monthly gross churn", ":material/trending_down:", "bar"),
+RANGE_OPTIONS = {
+    "3 Hari Terakhir": "last_3d",
+    "7 Hari Terakhir": "last_7d",
+    "14 Hari Terakhir": "last_14d",
+    "28 Hari Terakhir": "last_28d",
+    "30 Hari Terakhir": "last_30d",
+    "All Time (Maximum)": "maximum",
 }
 
-filters = data.current_filters()
 
+def _build_whatsapp_summary(
+    df: pd.DataFrame,
+    scope_label: str,
+    range_label: str,
+    low_budget_df: pd.DataFrame,
+    open_todos: pd.DataFrame,
+) -> str:
+    today_str = datetime.now().strftime("%d %b %Y")
 
-def export_csv() -> bytes:
-    # Called only when the button is clicked, so the button renders before the
-    # data has loaded.
-    accounts, _ = data.load_book()
-    return data.accounts_csv(data.filter_accounts(accounts, filters))
+    if scope_label != "Semua Klien (Agensi)" and len(df) == 1:
+        row = df.iloc[0]
+        spend = int(row["Window Spend"])
+        results = int(row["Results"])
+        cpr = int(row["CPR"])
+        ctr = float(row["CTR"])
+        sisa = int(row["Sisa Budget"])
+        daily = int(row["Daily Budget"])
+        runway = float(row["Runway Days"])
 
+        lines = [
+            f"*Update Performa Meta Ads — {row['Client']}*",
+            f"Periode: {range_label} (per {today_str})",
+            "",
+            f"• *Total Spend:* Rp {spend:,.0f}",
+            f"• *Leads / WA Masuk:* {results:,} leads",
+            f"• *Cost per Result (CPR):* Rp {cpr:,.0f}",
+            f"• *CTR:* {ctr:.2f}%",
+            f"• *Sisa Budget:* Rp {sisa:,.0f} (Daily: Rp {daily:,.0f}/hari)",
+        ]
 
-@st.fragment(parallel=True)
-def kpi_card(kpi: str, filters: data.Filters) -> None:
-    """One certified KPI. The page calls it inside its ``st.skeleton``."""
-    accounts, history = data.load_book()
-    ids = data.filter_accounts(accounts, filters).index
-    series = data.monthly_kpis(history, ids, filters.months)[kpi]
-    first, last = series.iloc[0], series.iloc[-1]
-    window = f"vs. {filters.months} months ago"
-    if kpi == "arr":
-        value, delta, description = money(last), signed_pct(change(last, first)), window
-    elif kpi == "net_new_mrr":
-        average = series.iloc[1:-1].mean()
-        value, delta = money(last), signed_pct(change(last, average))
-        description = "vs. period average"
-    elif kpi == "nrr":
-        value, delta, description = f"{last:.1f}%", signed_pts(last - first), window
-    else:
-        value = f"{last:.1f}%"
-        delta = signed_pts(last - series.iloc[1:].mean())
-        description = "vs. period average"
-    label, icon, chart_type = KPIS[kpi]
-    st.metric(
-        f"{label} :green[:material/verified:]",
-        value,
-        delta,
-        delta_color="inverse" if kpi == "gross_churn" else "normal",
-        delta_description=description,
-        chart_data=series.iloc[1:],
-        chart_type=chart_type,
-        icon=icon,
-        border=True,
-        help=DEFINITIONS[kpi].measures,
-        height=KPI_HEIGHT,
-    )
+        if daily > 0 and (runway < 3.0 or sisa < 500000):
+            saran_topup = int(daily * 7)
+            lines.extend([
+                "",
+                f"⚠️ *Info Top-Up:* Sisa budget cukup untuk ~{runway:.1f} hari lagi. "
+                f"Rekomendasi top-up 7 hari ke depan sekitar *Rp {saran_topup:,.0f}* agar iklan tetap jalan tanpa terputus.",
+            ])
 
+        if not open_todos.empty:
+            lines.extend(["", "*Next Action / Progress Tim:*"])
+            for _, t in open_todos.head(3).iterrows():
+                lines.append(f"• {t['Task']}")
 
-@st.fragment(parallel=True)
-def mrr_growth_card(filters: data.Filters) -> None:
-    """MRR by plan, with a $/% view and a menu with forecast and comparison."""
-    with st.container(border=True, height="stretch"):
-        controls = card_header(
-            "MRR by plan", "Monthly recurring revenue, stacked by plan", certified=True
+        lines.extend(["", "Kabari jika ada feedback atau penyesuaian target ya. Terima kasih! 🙏"])
+        return "\n".join(lines)
+
+    # Agency-wide summary across all active clients
+    total_spend = int(df["Window Spend"].sum())
+    total_results = int(df["Results"].sum())
+    blended_cpr = round(total_spend / total_results) if total_results > 0 else 0
+    total_sisa = int(df["Sisa Budget"].sum())
+
+    lines = [
+        f"*PM Media — Meta Ads Agency Digest*",
+        f"Periode: {range_label} (per {today_str})",
+        "",
+        f"• *Total Agency Spend:* Rp {total_spend:,.0f}",
+        f"• *Total Leads / WA:* {total_results:,} leads",
+        f"• *Blended CPR:* Rp {blended_cpr:,.0f}",
+        f"• *Total Sisa Budget:* Rp {total_sisa:,.0f}",
+        "",
+        "*Breakdown per Klien:*",
+    ]
+
+    for _, r in df.iterrows():
+        lines.append(
+            f"• *{r['Client']}:* Spend Rp {int(r['Window Spend']):,.0f} | "
+            f"{int(r['Results'])} leads (CPR Rp {int(r['CPR']):,.0f}) | "
+            f"Sisa Rp {int(r['Sisa Budget']):,.0f}"
         )
-        view = controls.segmented_control(
-            "View",
-            ["$", "%"],
-            default="$",
-            required=True,
-            key="growth_view",
-            label_visibility="collapsed",
-            help="Show absolute MRR or each plan's share",
-        )
-        card_menu(
-            controls,
-            "mrr_by_plan",
-            {"mrr_forecast": "forecast", "mrr_compare": "last year"},
-        )
-        with st.skeleton(height=CHART_HEIGHT):
-            accounts, history = data.load_book()
-            region_accounts = accounts[accounts["region"].isin(filters.regions)]
-            monthly = data.mrr_by_plan(history, region_accounts, filters.months)
-            year_earlier = None
-            if st.session_state.get("mrr_compare"):
-                year_earlier = data.mrr_by_plan(
-                    history, region_accounts, filters.months, years_back=1
-                )
-            st.echarts_chart(
-                charts.mrr_growth(
-                    monthly,
-                    filters.plans,
-                    share=view == "%",
-                    forecast=data.mrr_forecast(monthly)
-                    if st.session_state.get("mrr_forecast")
-                    else None,
-                    year_earlier=year_earlier,
-                    milestones=data.milestones(filters),
-                ),
-                height=CHART_HEIGHT,
-                alt="Monthly recurring revenue by plan over time; Enterprise contributes most",
+
+    if not low_budget_df.empty:
+        lines.extend(["", "⚠️ *Klien Butuh Top-Up (< 3 Hari Runway):*"])
+        for _, lb in low_budget_df.iterrows():
+            saran = int(lb["Daily Budget"] * 7)
+            lines.append(
+                f"• *{lb['Client']}* — sisa Rp {int(lb['Sisa Budget']):,.0f} "
+                f"({lb['Runway Days']:.1f} hari) → saran top-up Rp {saran:,.0f}"
             )
 
+    return "\n".join(lines)
 
-@st.fragment(parallel=True)
-def mrr_bridge_chart(filters: data.Filters) -> None:
-    accounts, history = data.load_book()
-    ids = data.filter_accounts(accounts, filters).index
-    movements = data.mrr_movements(history, ids, filters.months)
-    st.echarts_chart(
-        charts.mrr_bridge(movements),
-        height=CHART_HEIGHT,
-        alt=(
-            f"MRR grew from {money(movements['start'])} to {money(movements['end'])}, "
-            "mostly from expansion"
-        ),
+
+# --- TOP FILTER BAR ---
+f_range, f_client = st.columns([1.3, 2.7])
+
+with f_range:
+    selected_range_label = st.selectbox(
+        "Rentang Waktu Overview",
+        options=list(RANGE_OPTIONS.keys()),
+        index=1,  # Default: 7 Hari Terakhir
     )
 
+date_preset = RANGE_OPTIONS[selected_range_label]
+accounts_df = fetch_all_accounts_summary(date_preset=date_preset)
 
-@st.fragment(parallel=True)
-def usage_chart(filters: data.Filters) -> None:
-    matrix = data.usage_matrix(data.load_usage(), filters.regions)
-    st.echarts_chart(
-        charts.usage_heatmap(matrix),
-        height=USAGE_HEIGHT,
-        alt="Product sessions by weekday and UTC hour, busiest on weekday afternoons",
-    )
+if accounts_df.empty:
+    st.warning("Data akun Meta Ads belum tersedia. Cek kredensial di secrets.toml.")
+    st.stop()
 
+with f_client:
+    client_choices = ["Semua Klien (Agensi)"] + accounts_df["Client"].tolist()
+    selected_scope = st.selectbox("Scope Klien", options=client_choices)
 
-@st.fragment
-def industry_drilldown(filters: data.Filters) -> None:
-    """Donut of MRR by industry that filters the top-accounts table on click.
-
-    This is a regular (not parallel) fragment because a click in the table
-    opens a dialog, and selecting a slice reruns only this section.
-    """
-    accounts, _ = data.load_book()
-    accounts = data.filter_accounts(accounts, filters)
-    active = accounts[accounts["mrr"] > 0]
-    by_industry = (
-        active.groupby("industry")["mrr"].sum().reindex(data.INDUSTRIES, fill_value=0)
-    )
-
-    mix_col, table_col = st.columns([2, 3])
-    with mix_col.container(border=True, height="stretch"):
-        controls = card_header(
-            "Revenue by industry",
-            "Click a slice to filter the accounts",
-            certified=True,
-        )
-        card_menu(controls, "industry_mix")
-        event = st.echarts_chart(
-            charts.industry_mix(by_industry),
-            on_select="rerun",
-            height=CHART_HEIGHT + 40,
-            alt="Share of MRR by industry",
-        )
-
-    selected = [
-        data.INDUSTRIES[index]
-        for group in event.selection.selected
-        for index in group["data_indices"]
-    ]
-    top = active[active["industry"].isin(selected)] if selected else active
-    top = top.nlargest(10, "mrr")
-
-    with table_col.container(border=True, height="stretch"):
-        controls = card_header(
-            "Top accounts",
-            f"{selected[0]} customers by MRR"
-            if selected
-            else "Largest customers by MRR",
-        )
-        if selected:
-            controls.badge(selected[0], icon=":material/filter_alt:", color="primary")
-        table = account_table(top)
-        st.dataframe(
-            table,
-            column_config=account_columns(compact=True, key="top_accounts_click"),
-            hide_index=True,
-            height=CHART_HEIGHT + 40,
-            alt="Top accounts by monthly recurring revenue",
-        )
-        open_clicked_account(table, "top_accounts_click")
-
-
-actions = section_header(
-    "Revenue",
-    help="Certified metrics, owned by revenue operations and refreshed hourly.",
-    sql="revenue",
+scoped_df = (
+    accounts_df
+    if selected_scope == "Semua Klien (Agensi)"
+    else accounts_df[accounts_df["Client"] == selected_scope]
 )
-actions.badge("Live", icon=":material/radio_button_checked:", color="green")
-actions.download_button(
-    "Export",
-    export_csv,
-    file_name="nimbus_accounts.csv",
+
+# --- KPI UTAMA SESUAI RENTANG WAKTU ---
+window_spend = int(scoped_df["Window Spend"].sum())
+total_results = int(scoped_df["Results"].sum())
+blended_cpr = round(window_spend / total_results) if total_results > 0 else 0
+sisa_budget = int(scoped_df["Sisa Budget"].sum())
+daily_budget = int(scoped_df["Daily Budget"].sum())
+
+low_budget_df = scoped_df[
+    (scoped_df["Daily Budget"] > 0)
+    & ((scoped_df["Runway Days"] < 3.0) | (scoped_df["Sisa Budget"] < 500000))
+].sort_values(by="Runway Days", ascending=True)
+
+k1, k2, k3, k4 = st.columns(4)
+k1.metric(f"Spend ({selected_range_label})", f"Rp {window_spend:,.0f}")
+k2.metric(f"Leads / WA ({selected_range_label})", f"{total_results:,}")
+k3.metric("Blended CPR", f"Rp {blended_cpr:,.0f}")
+k4.metric(
+    "Total Sisa Budget",
+    f"Rp {sisa_budget:,.0f}",
+    delta=f"Daily: Rp {daily_budget:,.0f}/hari",
+)
+
+# --- ALERT BUDGET MINIM / BUTUH TOP-UP ---
+if not low_budget_df.empty:
+    with st.expander(f"⚠️ {len(low_budget_df)} Klien Butuh Top-Up Segera (Klik untuk Detail)", expanded=False):
+        topup_df = low_budget_df[["Client", "Sisa Budget", "Daily Budget", "Runway Days", "CPR"]].copy()
+        topup_df["Saran Top-Up (7 Hari)"] = (topup_df["Daily Budget"] * 7).round(0)
+        st.dataframe(
+            topup_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Sisa Budget": st.column_config.NumberColumn("Sisa Budget", format="Rp %d"),
+                "Daily Budget": st.column_config.NumberColumn("Daily Budget", format="Rp %d"),
+                "Runway Days": st.column_config.NumberColumn("Runway", format="%.1f hari"),
+                "CPR": st.column_config.NumberColumn(f"CPR ({selected_range_label})", format="Rp %d"),
+                "Saran Top-Up (7 Hari)": st.column_config.NumberColumn("Saran Top-Up (7 Hari)", format="Rp %d"),
+            },
+        )
+
+st.divider()
+
+# --- TABEL RINGKASAN PERFORMA KLIEN ---
+st.subheader(f"Ringkasan Performa Klien ({selected_range_label})")
+
+display_cols = ["Client", "Window Spend", "Results", "CPR", "CTR", "Sisa Budget", "Daily Budget", "Runway Days", "Status"]
+st.dataframe(
+    scoped_df[display_cols],
+    use_container_width=True,
+    hide_index=True,
+    column_config={
+        "Client": st.column_config.TextColumn("Client", width="medium"),
+        "Window Spend": st.column_config.NumberColumn(f"Spend ({selected_range_label})", format="Rp %d"),
+        "Results": st.column_config.NumberColumn("Leads / WA"),
+        "CPR": st.column_config.NumberColumn("CPR", format="Rp %d"),
+        "CTR": st.column_config.NumberColumn("CTR (%)", format="%.2f%%"),
+        "Sisa Budget": st.column_config.NumberColumn("Sisa Budget", format="Rp %d"),
+        "Daily Budget": st.column_config.NumberColumn("Daily Budget", format="Rp %d"),
+        "Runway Days": st.column_config.NumberColumn("Runway", format="%.1f hari"),
+        "Status": st.column_config.TextColumn("Status"),
+    },
+)
+
+# --- TREND HARIAN ---
+trend_acct_id = scoped_df.iloc[0]["Ad Account ID"]
+trend_client_name = scoped_df.iloc[0]["Client"]
+trend_preset = "last_7d" if date_preset == "maximum" else date_preset
+trend_df = fetch_daily_cpr_trend(trend_acct_id, date_preset=trend_preset)
+
+if not trend_df.empty:
+    st.subheader(f"Trend Harian — {trend_client_name} ({selected_range_label})")
+    c_chart1, c_chart2 = st.columns(2)
+    with c_chart1:
+        st.caption("Daily Spend (IDR)")
+        st.bar_chart(trend_df.set_index("Date")["Daily Spend"])
+    with c_chart2:
+        st.caption("Daily CPR (IDR)")
+        st.line_chart(trend_df.set_index("Date")["CPR"])
+
+st.divider()
+
+# --- OPERATIONAL QUEUES: TO-DO LIST & CONTENT QUEUE ---
+todo_df = fetch_todo_queue()
+open_todos_scoped = pd.DataFrame()
+if not todo_df.empty:
+    open_todos_scoped = todo_df[~todo_df["Done"]].copy()
+    if selected_scope != "Semua Klien (Agensi)":
+        open_todos_scoped = open_todos_scoped[
+            open_todos_scoped["Client"].str.lower() == selected_scope.lower()
+        ]
+
+col_todo, col_content = st.columns([1.3, 1])
+
+with col_todo:
+    st.subheader("Open To-Do Queue (Avera / n8n)")
+    if todo_df.empty:
+        st.info("Tidak ada data di tab 'To Do'.")
+    elif open_todos_scoped.empty:
+        st.success("Semua task sudah selesai!")
+    else:
+        st.dataframe(
+            open_todos_scoped[["Client", "Task", "Assignee", "Due Date", "Priority"]],
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Client": st.column_config.TextColumn("Client", width="medium"),
+                "Task": st.column_config.TextColumn("Task", width="large"),
+                "Assignee": st.column_config.TextColumn("Assignee", width="small"),
+                "Due Date": st.column_config.TextColumn("Due Date", width="small"),
+                "Priority": st.column_config.TextColumn("Prioritas", width="small"),
+            },
+        )
+
+with col_content:
+    st.subheader("Content Production Queue")
+    content_df = fetch_content_queue()
+    if not content_df.empty:
+        if selected_scope != "Semua Klien (Agensi)":
+            content_df = content_df[content_df["Client"].str.lower() == selected_scope.lower()]
+
+        st.dataframe(
+            content_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Client": st.column_config.TextColumn("Client"),
+                "Delivered": st.column_config.NumberColumn("Delivered"),
+                "Quota": st.column_config.NumberColumn("Quota"),
+                "Pending_Queue": st.column_config.NumberColumn("Antrean (To Do)"),
+            },
+        )
+
+st.divider()
+
+# --- COPYABLE WHATSAPP SUMMARY & CSV EXPORT ---
+st.subheader("WhatsApp Client Performance Summary")
+st.caption("Klik ikon copy di pojok kanan atas kotak di bawah untuk langsung paste ke WhatsApp klien atau grup tim.")
+
+wa_summary_text = _build_whatsapp_summary(
+    df=scoped_df,
+    scope_label=selected_scope,
+    range_label=selected_range_label,
+    low_budget_df=low_budget_df,
+    open_todos=open_todos_scoped,
+)
+
+st.code(wa_summary_text, language=None)
+
+csv_bytes = scoped_df[display_cols].to_csv(index=False).encode("utf-8")
+safe_scope_slug = selected_scope.lower().replace(" ", "_").replace("(", "").replace(")", "")
+st.download_button(
+    label=f"Download CSV ({selected_scope} — {selected_range_label})",
+    data=csv_bytes,
+    file_name=f"pm_media_{safe_scope_slug}_{date_preset}.csv",
     mime="text/csv",
     icon=":material/download:",
-    on_click="ignore",
 )
-
-# The main script draws every skeleton, so the page has its final layout from
-# the first paint. Each KPI's metric replaces its skeleton when its data arrives.
-with st.container(horizontal=True):
-    for kpi in KPIS:
-        with st.skeleton(height=KPI_HEIGHT):
-            kpi_card(kpi, filters)
-
-growth_col, bridge_col = st.columns([3, 2])
-with growth_col:
-    mrr_growth_card(filters)
-with bridge_col.container(border=True, height="stretch"):
-    controls = card_header(
-        "MRR bridge",
-        f"How MRR moved over the last {filters.months} months",
-        certified=True,
-    )
-    card_menu(controls, "mrr_bridge")
-    with st.skeleton(height=CHART_HEIGHT):
-        mrr_bridge_chart(filters)
-
-with st.container(border=True):
-    controls = card_header(
-        "When customers use Nimbus",
-        "Product sessions by weekday and hour (UTC) — shifts with the region filter",
-        certified=True,
-    )
-    card_menu(controls, "usage")
-    with st.skeleton(height=USAGE_HEIGHT):
-        usage_chart(filters)
-
-# A regular fragment runs in the main script and blocks it while it loads, so
-# it comes last, after every parallel fragment has started.
-with st.skeleton(height=DRILLDOWN_HEIGHT):
-    industry_drilldown(filters)

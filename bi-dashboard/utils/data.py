@@ -1,514 +1,560 @@
-"""Synthetic data, cached loaders, and filter helpers for the Nimbus BI demo.
-
-Replace the ``_generate_*`` functions with real queries (for example
-``st.connection("snowflake").query(...)``). Keep the cached loaders returning
-the unfiltered source data, and apply the cheap interactive filters outside
-the cache.
-"""
-
-from __future__ import annotations
-
-import time
-from dataclasses import dataclass
-from datetime import date, timedelta
-
-import numpy as np
-import pandas as pd
-
+from datetime import datetime, timezone, timedelta
 import streamlit as st
+import pandas as pd
+import requests
 
-# Simulates warehouse latency on the first (uncached) load so the skeleton
-# loading states are visible. Set to 0 when wiring up a real data source.
-SIMULATED_LATENCY_S = 0.8
+try:
+    import gspread
+    from google.oauth2.service_account import Credentials
+    GSPREAD_AVAILABLE = True
+except ImportError:
+    GSPREAD_AVAILABLE = False
 
-# The 24-month window needs one extra month plus a year of lookback for NRR.
-N_MONTHS = 40
-PERIODS = {"3M": 3, "6M": 6, "12M": 12, "24M": 24}
-DEFAULT_PERIOD = "24M"
-
-REGIONS = ["North America", "EMEA", "APAC", "LATAM"]
-PLANS = ["Enterprise", "Pro", "Starter"]
-INDUSTRIES = ["Fintech", "Healthcare", "Retail", "Manufacturing", "Media", "Logistics"]
-PRODUCTS = ["Analytics", "Automation", "AI copilot", "Data sync", "Security"]
-STATUSES = ["Healthy", "Needs attention", "At risk", "Churned"]
-STAGES = [
-    "Prospecting",
-    "Discovery",
-    "Proposal",
-    "Negotiation",
-    "Closed won",
-    "Closed lost",
-]
-OPEN_STAGES = STAGES[:4]
-SOURCES = ["Inbound", "Outbound", "Partner", "Events"]
-WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-
-STAGE_PROBABILITY = {
-    "Prospecting": 0.1,
-    "Discovery": 0.25,
-    "Proposal": 0.5,
-    "Negotiation": 0.75,
-    "Closed won": 1.0,
-    "Closed lost": 0.0,
-}
-
-_CSMS = ["Ava Chen", "Marcus Reid", "Priya Nair", "Jonas Berg", "Sofia Rossi"]
-_AES = [
-    "Diego Alvarez",
-    "Hannah Kim",
-    "Liam Walsh",
-    "Noor Haddad",
-    "Ethan Brooks",
-    "Mei Tanaka",
-]
-_NAME_PREFIXES = [
-    "Apex", "Bluefin", "Cobalt", "Driftwood", "Ember", "Fjordline", "Granite",
-    "Halcyon", "Ionix", "Juniper", "Keystone", "Lumora", "Meridian", "Novalis",
-    "Orchid", "Pinnacle", "Quartzite", "Redwood", "Solstice", "Tidewater",
-    "Umbra", "Vantage", "Willowmere", "Zephyr", "Aurora", "Basalt", "Cinder",
-    "Delta Nine", "Evergreen", "Foxglove",
-]  # fmt: skip
-_NAME_SUFFIXES = [
-    "Labs", "Health", "Logistics", "Systems", "Capital", "Retail", "Robotics",
-    "Media", "Foods", "Energy", "Analytics", "Bio",
-]  # fmt: skip
-_PLAN_MRR_RANGE = {
-    "Starter": (500, 2_000),
-    "Pro": (1_500, 6_000),
-    "Enterprise": (6_000, 22_000),
-}
-_PLAN_SEAT_PRICE = {"Starter": 25, "Pro": 45, "Enterprise": 70}
-_PLAN_DEAL_RANGE = {
-    "Starter": (4_000, 15_000),
-    "Pro": (18_000, 70_000),
-    "Enterprise": (90_000, 380_000),
-}
-# Hour offset of each region's business day relative to UTC, used to shift
-# the product usage pattern so the region filter changes the heatmap.
-_REGION_UTC_OFFSET = {"North America": -6, "EMEA": 1, "APAC": 8, "LATAM": -3}
-# Product and pricing milestones that time-series charts can annotate, as the
-# number of months before the current month.
-_MILESTONES = [
-    (19, "Pro price change"),
-    (13, "EMEA launch"),
-    (7, "AI copilot GA"),
-    (2, "Usage billing"),
+CLIENT_ACCOUNTS = [
+    {"Client": "RDMA Design", "Ad Account IDs": ["act_1782536002300982"], "Aliases": ["RDMA"], "Industry": "Architecture & Design"},
+    {"Client": "Interbox", "Ad Account IDs": ["act_1093204939961227", "act_916304569434955"], "Aliases": ["interbox new fix"], "Industry": "Modular Fit-Out"},
+    {"Client": "ADR", "Ad Account IDs": ["act_25751586794520106"], "Aliases": ["ADR Architect"], "Industry": "Interior Build"},
 ]
 
+GRAPH_API_VERSION = "v26.0"
+LEAD_ACTION_TYPES = {
+    "onsite_conversion.messaging_conversation_started_7d",
+    "lead",
+    "offsite_conversion.fb_pixel_lead",
+}
+WIB = timezone(timedelta(hours=7))
 
-@dataclass(frozen=True)
-class Filters:
-    """Global filters set in the toolbar of the entrypoint."""
 
-    period: str
-    regions: tuple[str, ...]
-    plans: tuple[str, ...]
-    annotations: bool
+def get_meta_tokens() -> list[str]:
+    try:
+        if "META_ACCESS_TOKENS" in st.secrets:
+            return [t.strip() for t in st.secrets["META_ACCESS_TOKENS"] if t and t.strip()]
+        if "META_ACCESS_TOKEN" in st.secrets and st.secrets["META_ACCESS_TOKEN"]:
+            return [st.secrets["META_ACCESS_TOKEN"].strip()]
+    except Exception:
+        pass
+    return []
 
-    @property
-    def months(self) -> int:
-        return PERIODS[self.period]
 
-    def describe(self) -> str:
-        regions = (
-            "All regions"
-            if len(self.regions) == len(REGIONS)
-            else ", ".join(self.regions)
+def has_live_meta_credentials() -> bool:
+    return len(get_meta_tokens()) > 0
+
+
+def has_live_sheets_credentials() -> bool:
+    try:
+        return (
+            GSPREAD_AVAILABLE
+            and "gcp_service_account" in st.secrets
+            and "GOOGLE_SHEET_ID" in st.secrets
         )
-        plans = "all plans" if len(self.plans) == len(PLANS) else ", ".join(self.plans)
-        return f"{regions} · {plans} · last {self.months} months"
+    except Exception:
+        return False
 
 
-def current_filters() -> Filters:
-    """Read the global toolbar filters from Session State."""
-    period = st.session_state.get("period") or DEFAULT_PERIOD
-    regions = tuple(st.session_state.get("regions") or REGIONS)
-    plans = tuple(st.session_state.get("plans") or PLANS)
-    annotations = st.session_state.get("annotations", False)
-    return Filters(period=period, regions=regions, plans=plans, annotations=annotations)
+def _extract_results(actions: list) -> int:
+    if not actions:
+        return 0
+    total = 0
+    for act in actions:
+        if act.get("action_type") in LEAD_ACTION_TYPES:
+            total += int(float(act.get("value", 0)))
+    return total
 
 
-def month_index() -> pd.DatetimeIndex:
-    """Return the first day of each month in the generated history."""
-    this_month = pd.Timestamp(date.today()).to_period("M").to_timestamp()
-    return pd.date_range(end=this_month, periods=N_MONTHS, freq="MS")
-
-
-def milestones(filters: Filters) -> list[tuple[pd.Timestamp, str]]:
-    """Return the milestones inside the selected period, if annotations are on."""
-    if not filters.annotations:
+def _parse_ad_account_ids(raw_ids: str) -> list[str]:
+    if not raw_ids:
         return []
-    months = month_index()
-    return [
-        (months[-1 - ago], label) for ago, label in _MILESTONES if ago < filters.months
-    ]
+    result = []
+    for part in str(raw_ids).split(","):
+        val = part.strip()
+        if not val:
+            continue
+        result.append(val if val.startswith("act_") else f"act_{val}")
+    return result
 
 
-# =============================================================================
-# Synthetic data generation (replace with your data source)
-# =============================================================================
+def _get_gspread_client():
+    scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+    creds = Credentials.from_service_account_info(st.secrets["gcp_service_account"], scopes=scopes)
+    return gspread.authorize(creds)
 
 
-def _account_names(rng: np.random.Generator, count: int) -> list[str]:
-    combos = [f"{p} {s}" for p in _NAME_PREFIXES for s in _NAME_SUFFIXES]
-    return list(rng.choice(combos, size=count, replace=count > len(combos)))
+@st.cache_data(ttl=120)
+def fetch_klien_aktif_directory() -> list[dict]:
+    if not has_live_sheets_credentials():
+        return CLIENT_ACCOUNTS
+
+    try:
+        gc = _get_gspread_client()
+        spreadsheet = gc.open_by_key(st.secrets["GOOGLE_SHEET_ID"])
+        sheet = spreadsheet.worksheet("Klien Aktif")
+        records = sheet.get_all_records()
+        if not records:
+            return CLIENT_ACCOUNTS
+
+        directory = []
+        seen = set()
+        for row in records:
+            client_name = str(row.get("client_name", "")).strip()
+            status = str(row.get("status", "active")).strip().lower()
+            if not client_name or "DABARCH" in client_name.upper() or client_name in seen:
+                continue
+            if status and status != "active":
+                continue
+
+            seen.add(client_name)
+            aliases = [a.strip() for a in str(row.get("aliases", "")).split(",") if a.strip()]
+            acct_ids = _parse_ad_account_ids(row.get("ad_account_ids", ""))
+            notes = str(row.get("notes", "")).strip()
+
+            directory.append({
+                "Client": client_name,
+                "Aliases": aliases,
+                "Ad Account IDs": acct_ids,
+                "Industry": notes if notes else "Client Account",
+            })
+
+        return directory if directory else CLIENT_ACCOUNTS
+    except Exception as e:
+        st.warning(f"Gagal membaca tab 'Klien Aktif': {e}")
+        return CLIENT_ACCOUNTS
 
 
-def _generate_book(n_accounts: int = 260) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Generate customer accounts and their monthly MRR history."""
-    rng = np.random.default_rng(7)
-    months = month_index()
+@st.cache_data(ttl=120)
+def fetch_active_clients() -> list[str]:
+    return [row["Client"] for row in fetch_klien_aktif_directory()]
 
-    plan = rng.choice(PLANS, n_accounts, p=[0.17, 0.37, 0.46])
-    region = rng.choice(REGIONS, n_accounts, p=[0.42, 0.3, 0.18, 0.1])
-    industry = rng.choice(INDUSTRIES, n_accounts)
-    # Bias signups toward older months so the book has a mature base.
-    start = np.minimum(
-        (rng.beta(1.3, 2.2, n_accounts) * N_MONTHS).astype(int), N_MONTHS - 1
-    )
-    low = np.array([_PLAN_MRR_RANGE[p][0] for p in plan])
-    high = np.array([_PLAN_MRR_RANGE[p][1] for p in plan])
-    initial_mrr = rng.uniform(low, high)
-    drift = rng.normal(0.016, 0.018, n_accounts)
 
-    # Monthly growth factors: drift plus noise, with occasional seat expansions
-    # and contractions so the MRR bridge has every kind of movement.
-    factors = 1 + drift[:, None] + rng.normal(0, 0.025, (n_accounts, N_MONTHS))
-    jumps = rng.random((n_accounts, N_MONTHS))
-    factors = np.where(jumps > 0.975, factors * 1.22, factors)
-    factors = np.where(jumps < 0.02, factors * 0.82, factors)
-
-    month_offsets = np.arange(N_MONTHS)[None, :] - start[:, None]
-    active = month_offsets >= 0
-    cumulative = np.cumprod(np.where(active, factors, 1.0), axis=1, dtype=float)
-    growth = cumulative / np.take_along_axis(cumulative, start[:, None], axis=1)
-    mrr = np.where(active, initial_mrr[:, None] * growth, 0.0)
-
-    churn_month = np.where(
-        rng.random(n_accounts) < 0.2,
-        start + rng.integers(4, 30, n_accounts),
-        N_MONTHS + 1,
-    )
-    mrr = np.where(np.arange(N_MONTHS)[None, :] >= churn_month[:, None], 0.0, mrr)
-    mrr = np.round(mrr / 10) * 10
-
-    ids = [f"ACC-{1000 + i}" for i in range(n_accounts)]
-    history = pd.DataFrame(mrr, index=ids, columns=months)
-    history.index.name = "account_id"
-
-    current_mrr = mrr[:, -1]
-    trend = mrr[:, -12:]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        momentum = np.where(trend[:, 0] > 0, trend[:, -1] / trend[:, 0] - 1, 0.3)
-    health = np.clip(56 + momentum * 50 + rng.normal(0, 16, n_accounts), 3, 99)
-    status = np.select(
-        [current_mrr == 0, health >= 70, health >= 45],
-        ["Churned", "Healthy", "Needs attention"],
-        default="At risk",
-    )
-
-    product_count = np.clip(
-        rng.poisson(
-            np.where(plan == "Enterprise", 3.2, np.where(plan == "Pro", 2.2, 1.2))
-        ),
-        1,
-        len(PRODUCTS),
-    )
-    products = [
-        sorted(rng.choice(PRODUCTS, size=k, replace=False), key=PRODUCTS.index)
-        for k in product_count
-    ]
-    adoption = [
-        [
-            int(rng.uniform(55, 98)) if product in owned else int(rng.uniform(0, 18))
-            for product in PRODUCTS
+@st.cache_data(ttl=600)
+def discover_client_accounts() -> list[dict]:
+    directory = fetch_klien_aktif_directory()
+    tokens = get_meta_tokens()
+    if not tokens:
+        return [
+            {
+                "Client": d["Client"],
+                "Ad Account ID": d["Ad Account IDs"][0],
+                "Ad Account IDs": d["Ad Account IDs"],
+                "Industry": d["Industry"],
+            }
+            for d in directory
+            if d.get("Ad Account IDs")
         ]
-        for owned in products
-    ]
 
-    signup_dates = [
-        months[s].date() + timedelta(days=int(rng.integers(0, 27))) for s in start
-    ]
-    today = date.today()
-    renewals = []
-    for signup in signup_dates:
-        renewal = signup.replace(year=today.year)
-        if renewal < today:
-            renewal = renewal.replace(year=today.year + 1)
-        renewals.append(renewal)
+    meta_by_id = {}
+    for token in tokens:
+        url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/me/adaccounts"
+        try:
+            res = requests.get(
+                url,
+                params={"fields": "id,name,account_status", "limit": 100, "access_token": token},
+                timeout=15,
+            ).json()
+            if "error" in res:
+                st.error(f"Meta Token Error: {res['error'].get('message')}")
+                continue
+            for acct in res.get("data", []):
+                acct_id = acct["id"]
+                meta_name = acct.get("name", "")
+                if "DABARCH" in meta_name.upper() or acct_id in meta_by_id:
+                    continue
+                meta_by_id[acct_id] = {"id": acct_id, "meta_name": meta_name, "_token": token}
+        except Exception as e:
+            st.warning(f"Account discovery failed: {e}")
 
-    seats = np.maximum(
-        1, np.round(current_mrr / np.array([_PLAN_SEAT_PRICE[p] for p in plan]))
-    ).astype(int)
+    mapped = []
+    for entry in directory:
+        acct_ids = entry.get("Ad Account IDs", [])
+        if not acct_ids:
+            continue
+        matched_tokens = {aid: meta_by_id[aid]["_token"] for aid in acct_ids if aid in meta_by_id}
+        primary_token = next(iter(matched_tokens.values()), tokens[0])
+        mapped.append({
+            "Client": entry["Client"],
+            "Ad Account ID": acct_ids[0],
+            "Ad Account IDs": acct_ids,
+            "Industry": entry["Industry"],
+            "_token": primary_token,
+            "_token_map": matched_tokens,
+        })
 
-    accounts = pd.DataFrame(
-        {
-            "account_id": ids,
-            "name": _account_names(rng, n_accounts),
-            "plan": plan,
-            "region": region,
-            "industry": industry,
-            "mrr": current_mrr,
-            "mrr_trend": [row.tolist() for row in trend],
-            "seats": np.where(current_mrr == 0, 0, seats),
-            "health": np.where(current_mrr == 0, 0, health.round()).astype(int),
-            "status": status,
-            "products": products,
-            "adoption": adoption,
-            "nps": rng.integers(-20, 85, n_accounts),
-            "owner": rng.choice(_CSMS, n_accounts),
-            "customer_since": signup_dates,
-            "renewal_date": renewals,
-        }
-    ).set_index("account_id")
-    return accounts, history
-
-
-def _generate_deals(n_deals: int = 900) -> pd.DataFrame:
-    """Generate sales opportunities created over the past two years."""
-    rng = np.random.default_rng(11)
-    today = pd.Timestamp(date.today())
-
-    plan = rng.choice(PLANS, n_deals, p=[0.18, 0.4, 0.42])
-    low = np.array([_PLAN_DEAL_RANGE[p][0] for p in plan])
-    high = np.array([_PLAN_DEAL_RANGE[p][1] for p in plan])
-    # Spread creation dates over the 24-month window, slightly favoring recent
-    # deals, so every month has closed deals.
-    age_days = (rng.beta(1.1, 1.4, n_deals) * 760 + 3).astype(int)
-    cycle_days = rng.integers(30, 180, n_deals)
-    source = rng.choice(SOURCES, n_deals, p=[0.38, 0.27, 0.2, 0.15])
-
-    # Deals older than their sales cycle are closed; partner and inbound
-    # deals win more often.
-    win_rate = np.select([source == "Partner", source == "Inbound"], [0.42, 0.34], 0.24)
-    closed = age_days > cycle_days
-    won = rng.random(n_deals) < win_rate
-    open_stage = rng.choice(OPEN_STAGES, n_deals, p=[0.34, 0.28, 0.22, 0.16])
-    stage = np.where(closed, np.where(won, "Closed won", "Closed lost"), open_stage)
-
-    created = today - pd.to_timedelta(age_days, unit="D")
-    close_date = created + pd.to_timedelta(cycle_days, unit="D")
-
-    deals = pd.DataFrame(
-        {
-            "deal_id": [f"OPP-{5000 + i}" for i in range(n_deals)],
-            "account": _account_names(rng, n_deals),
-            "plan": plan,
-            "region": rng.choice(REGIONS, n_deals, p=[0.42, 0.3, 0.18, 0.1]),
-            "source": source,
-            "owner": rng.choice(_AES, n_deals),
-            "stage": stage,
-            "amount": np.round(rng.uniform(low, high), -2),
-            "created": created.date,
-            "close_date": close_date.date,
-        }
-    ).set_index("deal_id")
-    return deals
+    return mapped
 
 
-def _generate_usage() -> pd.DataFrame:
-    """Generate product sessions by region, weekday, and UTC hour."""
-    rng = np.random.default_rng(3)
-    hours = np.arange(24)
-    weekday_weight = np.array([1.0, 1.06, 1.04, 0.98, 0.86, 0.32, 0.24])
+def _token_for_account(ad_account_id: str) -> str:
+    for acct in discover_client_accounts():
+        if ad_account_id in acct.get("_token_map", {}):
+            return acct["_token_map"][ad_account_id]
+        if ad_account_id in acct.get("Ad Account IDs", []) and acct.get("_token"):
+            return acct["_token"]
+    tokens = get_meta_tokens()
+    return tokens[0] if tokens else ""
+
+
+@st.cache_data(ttl=600)
+def fetch_all_accounts_summary(date_preset: str = "last_7d") -> pd.DataFrame:
+    if not has_live_meta_credentials():
+        return _mock_accounts_df()
+
+    clients = discover_client_accounts()
     rows = []
-    for region, offset in _REGION_UTC_OFFSET.items():
-        local_hour = (hours + offset) % 24
-        # Business-hours bell curve with a small lunch dip.
-        hourly = np.exp(-((local_hour - 13.5) ** 2) / 14) - 0.12 * np.exp(
-            -((local_hour - 12.5) ** 2) / 0.8
-        )
-        hourly = np.clip(hourly, 0.03, None)
-        scale = {"North America": 950, "EMEA": 700, "APAC": 430, "LATAM": 240}[region]
-        for day_index, day in enumerate(WEEKDAYS):
-            noise = rng.normal(1, 0.06, 24)
-            sessions = scale * hourly * weekday_weight[day_index] * noise
-            rows += [
-                {"region": region, "weekday": day, "hour": h, "sessions": int(s)}
-                for h, s in zip(hours, sessions, strict=True)
-            ]
+
+    for client in clients:
+        name = client["Client"]
+        acct_ids = client.get("Ad Account IDs", [])
+        if not acct_ids:
+            continue
+
+        total_all_time = 0.0
+        total_sisa = 0.0
+        total_daily = 0.0
+        total_window_spend = 0.0
+        total_window_results = 0
+        ctr_values = []
+        freq_values = []
+        any_active = False
+        fetched_any = False
+
+        for acct_id in acct_ids:
+            token = _token_for_account(acct_id)
+            try:
+                acct_res = requests.get(
+                    f"https://graph.facebook.com/{GRAPH_API_VERSION}/{acct_id}",
+                    params={
+                        "fields": "name,account_status,balance,spend_cap,amount_spent,currency",
+                        "access_token": token,
+                    },
+                    timeout=15,
+                ).json()
+
+                if "error" in acct_res:
+                    continue
+
+                fetched_any = True
+                divisor = 100 if acct_res.get("currency") == "USD" else 1
+                balance = float(acct_res.get("balance", 0)) / divisor
+                spend_cap = float(acct_res.get("spend_cap", 0)) / divisor
+                amount_spent = float(acct_res.get("amount_spent", 0)) / divisor
+
+                total_sisa += max(0.0, spend_cap - amount_spent) if spend_cap > 0 else balance
+                if acct_res.get("account_status", 1) == 1:
+                    any_active = True
+
+                camp_res = requests.get(
+                    f"https://graph.facebook.com/{GRAPH_API_VERSION}/{acct_id}/campaigns",
+                    params={
+                        "fields": "name,status,daily_budget",
+                        "effective_status": '["ACTIVE"]',
+                        "access_token": token,
+                    },
+                    timeout=15,
+                ).json()
+                total_daily += sum(
+                    float(c.get("daily_budget", 0)) / divisor
+                    for c in camp_res.get("data", [])
+                )
+
+                ins_url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{acct_id}/insights"
+                max_res = requests.get(
+                    ins_url,
+                    params={"date_preset": "maximum", "fields": "spend", "access_token": token},
+                    timeout=15,
+                ).json()
+                max_data = max_res.get("data", [])
+                total_all_time += float(max_data[0].get("spend", amount_spent)) if max_data else amount_spent
+
+                recent_res = requests.get(
+                    ins_url,
+                    params={
+                        "date_preset": date_preset,
+                        "fields": "spend,actions,ctr,frequency",
+                        "access_token": token,
+                    },
+                    timeout=15,
+                ).json()
+                recent_data = recent_res.get("data", [])
+                if recent_data:
+                    total_window_spend += float(recent_data[0].get("spend", 0))
+                    total_window_results += _extract_results(recent_data[0].get("actions", []))
+                    ctr_values.append(float(recent_data[0].get("ctr", 0)))
+                    freq_values.append(float(recent_data[0].get("frequency", 0)))
+
+            except Exception:
+                pass
+
+        if not fetched_any:
+            continue
+
+        cpr = (total_window_spend / total_window_results) if total_window_results > 0 else 0
+        avg_ctr = (sum(ctr_values) / len(ctr_values)) if ctr_values else 0.0
+        avg_freq = (sum(freq_values) / len(freq_values)) if freq_values else 0.0
+        runway_days = round(total_sisa / total_daily, 1) if total_daily > 0 else 999.0
+
+        rows.append({
+            "Client": name,
+            "Account Name": name,
+            "Ad Account ID": acct_ids[0],
+            "All Ad Account IDs": ", ".join(acct_ids),
+            "Industry": client["Industry"],
+            "All-Time Spend": round(total_all_time),
+            "All-Time Spend (IDR)": round(total_all_time),
+            "Window Spend": round(total_window_spend),
+            "Results": total_window_results,
+            "Sisa Budget": round(total_sisa),
+            "Sisa Budget (IDR)": round(total_sisa),
+            "Daily Budget": round(total_daily),
+            "Daily Budget (IDR)": round(total_daily),
+            "Runway Days": runway_days,
+            "CPR": round(cpr),
+            "CPR (IDR)": round(cpr),
+            "CTR": round(avg_ctr, 2),
+            "Frequency": round(avg_freq, 2),
+            "Status": "ACTIVE" if any_active else "INACTIVE",
+        })
+
+    return pd.DataFrame(rows) if rows else _mock_accounts_df()
+
+
+@st.cache_data(ttl=600)
+def fetch_active_creatives(ad_account_id: str) -> pd.DataFrame:
+    if not has_live_meta_credentials() or not ad_account_id:
+        return pd.DataFrame()
+
+    token = _token_for_account(ad_account_id)
+    url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{ad_account_id}/ads"
+    params = {
+        "effective_status": '["ACTIVE"]',
+        "fields": "name,adset{name},creative{thumbnail_url,body},insights.date_preset(last_7d){spend,actions,ctr}",
+        "limit": 25,
+        "access_token": token,
+    }
+    try:
+        res = requests.get(url, params=params, timeout=15).json()
+        rows = []
+        for ad in res.get("data", []):
+            creative = ad.get("creative", {})
+            adset_name = ad.get("adset", {}).get("name", "-")
+            insights_list = ad.get("insights", {}).get("data", [])
+            if insights_list:
+                ins = insights_list[0]
+                spend = float(ins.get("spend", 0))
+                results = _extract_results(ins.get("actions", []))
+                cpr = round(spend / results) if results > 0 else 0
+                ctr = round(float(ins.get("ctr", 0)), 2)
+            else:
+                spend, results, cpr, ctr = 0, 0, 0, 0.0
+
+            body_text = creative.get("body", "") or ""
+            rows.append({
+                "Thumbnail": creative.get("thumbnail_url", ""),
+                "Ad Name": ad.get("name", "Untitled Ad"),
+                "Ad Set": adset_name,
+                "Spend": round(spend),
+                "Results": results,
+                "CPR": cpr,
+                "CTR (%)": ctr,
+                "Caption": body_text[:90] + ("..." if len(body_text) > 90 else ""),
+            })
+        return pd.DataFrame(rows)
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=600)
+def fetch_client_campaigns(ad_account_id: str, date_preset: str = "last_7d") -> pd.DataFrame:
+    if not has_live_meta_credentials() or not ad_account_id:
+        return pd.DataFrame()
+
+    token = _token_for_account(ad_account_id)
+    res = requests.get(
+        f"https://graph.facebook.com/{GRAPH_API_VERSION}/{ad_account_id}/insights",
+        params={
+            "level": "campaign",
+            "date_preset": date_preset,
+            "fields": "campaign_name,spend,actions,ctr,frequency",
+            "access_token": token,
+        },
+        timeout=15,
+    ).json()
+
+    rows = []
+    for item in res.get("data", []):
+        spend = float(item.get("spend", 0))
+        results = _extract_results(item.get("actions", []))
+        cpr = (spend / results) if results > 0 else 0
+        rows.append({
+            "Campaign": item.get("campaign_name"),
+            "Spend": round(spend),
+            "Results": results,
+            "CPR": round(cpr),
+            "CTR (%)": round(float(item.get("ctr", 0)), 2),
+            "Freq": round(float(item.get("frequency", 0)), 2),
+            "Status": "ACTIVE",
+        })
     return pd.DataFrame(rows)
 
 
-# =============================================================================
-# Cached loaders
-# =============================================================================
+@st.cache_data(ttl=600)
+def fetch_daily_cpr_trend(ad_account_id: str = None, date_preset: str = "last_7d") -> pd.DataFrame:
+    fallback_trend = pd.DataFrame({
+        "Date": ["Nov 25", "Nov 26", "Nov 27", "Nov 28", "Nov 29", "Nov 30", "Dec 01"],
+        "Daily Spend": [0, 0, 0, 0, 0, 0, 0],
+        "CPR": [0, 0, 0, 0, 0, 0, 0],
+        "CPR (IDR)": [0, 0, 0, 0, 0, 0, 0],
+    })
+    if not has_live_meta_credentials() or not ad_account_id:
+        return fallback_trend
+
+    token = _token_for_account(ad_account_id)
+    try:
+        res = requests.get(
+            f"https://graph.facebook.com/{GRAPH_API_VERSION}/{ad_account_id}/insights",
+            params={
+                "date_preset": date_preset,
+                "time_increment": 1,
+                "fields": "date_start,spend,actions",
+                "access_token": token,
+            },
+            timeout=15,
+        ).json()
+        rows = []
+        for item in res.get("data", []):
+            spend = float(item.get("spend", 0))
+            results = _extract_results(item.get("actions", []))
+            cpr = round(spend / results) if results > 0 else 0
+            rows.append({
+                "Date": item.get("date_start", "")[5:],
+                "Daily Spend": round(spend),
+                "CPR": cpr,
+                "CPR (IDR)": cpr,
+            })
+        return pd.DataFrame(rows) if rows else fallback_trend
+    except Exception:
+        return fallback_trend
 
 
-# Every loader is called inside an ``st.skeleton`` block, so its spinner text
-# labels the skeleton during a slow load instead of drawing a second indicator.
-@st.cache_data(ttl="1h", show_spinner="Loading the customer book...")
-def load_book() -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Load customer accounts and their monthly MRR history."""
-    time.sleep(SIMULATED_LATENCY_S)
-    return _generate_book()
+@st.cache_data(ttl=120)
+def fetch_todo_queue() -> pd.DataFrame:
+    cols = ["Client", "Assignee", "Task", "Priority", "Created At", "Due Date", "Done", "Notes", "Todo ID", "_sheet_row"]
+    if not has_live_sheets_credentials():
+        return pd.DataFrame(columns=cols)
+
+    try:
+        gc = _get_gspread_client()
+        sheet = gc.open_by_key(st.secrets["GOOGLE_SHEET_ID"]).worksheet("To Do")
+        records = sheet.get_all_records()
+        if not records:
+            return pd.DataFrame(columns=cols)
+
+        rows = []
+        for idx, r in enumerate(records):
+            status_val = str(r.get("status", "open")).strip().lower()
+            task_text = str(r.get("task", "")).strip()
+            rows.append({
+                "Client": str(r.get("client", "")).strip(),
+                "Assignee": str(r.get("assignee", "")).strip(),
+                "Task": task_text,
+                "Priority": "High" if "🔴" in task_text else ("Medium" if "🟠" in task_text else "Normal"),
+                "Created At": str(r.get("created_at", "")).strip(),
+                "Due Date": str(r.get("due_date", "")).strip(),
+                "Done": status_val == "done",
+                "Notes": str(r.get("notes", "")).strip(),
+                "Todo ID": str(r.get("todo_id", "")).strip(),
+                "_sheet_row": idx + 2,
+            })
+        return pd.DataFrame(rows)
+    except Exception as e:
+        st.warning(f"Gagal membaca tab 'To Do': {e}")
+        return pd.DataFrame(columns=cols)
 
 
-@st.cache_data(ttl="15m", show_spinner="Loading deals...")
-def load_deals() -> pd.DataFrame:
-    """Load sales opportunities."""
-    time.sleep(SIMULATED_LATENCY_S)
-    return _generate_deals()
+def update_todo_status(sheet_row: int, done: bool) -> None:
+    if not has_live_sheets_credentials():
+        return
+
+    gc = _get_gspread_client()
+    sheet = gc.open_by_key(st.secrets["GOOGLE_SHEET_ID"]).worksheet("To Do")
+    headers = sheet.row_values(1)
+    now_iso = datetime.now(WIB).isoformat(timespec="milliseconds")
+
+    if "status" in headers:
+        sheet.update_cell(sheet_row, headers.index("status") + 1, "done" if done else "open")
+    if "last_updated_at" in headers:
+        sheet.update_cell(sheet_row, headers.index("last_updated_at") + 1, now_iso)
+    fetch_todo_queue.clear()
 
 
-@st.cache_data(ttl="1h", show_spinner="Loading product usage...")
-def load_usage() -> pd.DataFrame:
-    """Load product usage sessions by region, weekday, and hour."""
-    time.sleep(SIMULATED_LATENCY_S)
-    return _generate_usage()
+def append_todo_item(client: str, assignee: str, task: str, priority: str = "Normal", due_date: str = "", notes: str = "") -> None:
+    if not has_live_sheets_credentials():
+        return
 
+    gc = _get_gspread_client()
+    sheet = gc.open_by_key(st.secrets["GOOGLE_SHEET_ID"]).worksheet("To Do")
+    now = datetime.now(WIB)
+    todo_id = f"TD-{now.strftime('%Y%m%d-%H%M%S')}"
+    now_iso = now.isoformat(timespec="milliseconds")
 
-# =============================================================================
-# Filtering and aggregation (cheap, runs outside the cache)
-# =============================================================================
+    prefix = "🔴 " if priority == "High" else ("🟠 " if priority == "Medium" else "")
+    formatted_task = task if task.startswith(("🔴", "🟠", "🟡")) else f"{prefix}{task}".strip()
 
-
-def filter_accounts(accounts: pd.DataFrame, filters: Filters) -> pd.DataFrame:
-    mask = accounts["region"].isin(filters.regions) & accounts["plan"].isin(
-        filters.plans
+    sheet.append_row(
+        [todo_id, now_iso, client, formatted_task, assignee, "Brandon (Dashboard)", due_date, "open", "Streamlit BI", notes, now_iso],
+        value_input_option="USER_ENTERED",
     )
-    return accounts[mask]
+    fetch_todo_queue.clear()
 
 
-def filter_deals(deals: pd.DataFrame, filters: Filters) -> pd.DataFrame:
-    """Filter deals by the global filters, keeping open deals of any age."""
-    window_start = date.today() - timedelta(days=30 * filters.months)
-    in_window = (deals["created"] >= window_start) | deals["stage"].isin(OPEN_STAGES)
-    mask = (
-        deals["region"].isin(filters.regions)
-        & deals["plan"].isin(filters.plans)
-        & in_window
-    )
-    return deals[mask]
+@st.cache_data(ttl=120)
+def fetch_content_queue(default_quota: int = 12) -> pd.DataFrame:
+    active_directory = fetch_klien_aktif_directory()
+    todo_df = fetch_todo_queue()
+
+    content_keywords = ("konten", "reel", "carousel", "video", "desain", "talking head")
+    open_pending_map = {}
+    if not todo_df.empty:
+        open_todos = todo_df[~todo_df["Done"]]
+        for _, t in open_todos.iterrows():
+            task_lower = t["Task"].lower()
+            if any(kw in task_lower for kw in content_keywords):
+                c_name = t["Client"].lower()
+                open_pending_map[c_name] = open_pending_map.get(c_name, 0) + 1
+
+    sheet_content_map = {}
+    if has_live_sheets_credentials():
+        try:
+            gc = _get_gspread_client()
+            sheet = gc.open_by_key(st.secrets["GOOGLE_SHEET_ID"]).worksheet("Content")
+            for r in sheet.get_all_records():
+                c_key = str(r.get("Client", "")).strip().lower()
+                if c_key:
+                    sheet_content_map[c_key] = r
+        except Exception:
+            pass
+
+    rows = []
+    for entry in active_directory:
+        client_name = entry["Client"]
+        aliases = [a.lower() for a in entry.get("Aliases", [])]
+        match_keys = [client_name.lower()] + aliases
+
+        existing = next((sheet_content_map[k] for k in match_keys if k in sheet_content_map), None)
+        delivered = int(existing.get("Delivered", 0)) if existing and str(existing.get("Delivered", "")).isdigit() else 0
+        quota = int(existing.get("Quota", default_quota)) if existing and str(existing.get("Quota", "")).isdigit() else default_quota
+
+        auto_pending = sum(open_pending_map.get(k, 0) for k in match_keys)
+        sheet_pending = int(existing.get("Pending_Queue", 0)) if existing and str(existing.get("Pending_Queue", "")).isdigit() else 0
+
+        rows.append({
+            "Client": client_name,
+            "Delivered": delivered,
+            "Quota": quota,
+            "Pending_Queue": max(auto_pending, sheet_pending),
+        })
+
+    return pd.DataFrame(rows)
 
 
-def apply_deal_overrides(deals: pd.DataFrame) -> pd.DataFrame:
-    """Apply stage changes made in this session (for example, "Mark won")."""
-    overrides: dict[str, str] = st.session_state.get("deal_overrides", {})
-    if not overrides:
-        return deals
-    deals = deals.copy()
-    ids = [deal_id for deal_id in overrides if deal_id in deals.index]
-    deals.loc[ids, "stage"] = [overrides[deal_id] for deal_id in ids]
-    deals.loc[ids, "close_date"] = date.today()
-    return deals
-
-
-def with_deal_metrics(deals: pd.DataFrame) -> pd.DataFrame:
-    deals = deals.copy()
-    deals["probability"] = deals["stage"].map(STAGE_PROBABILITY)
-    deals["weighted"] = deals["amount"] * deals["probability"]
-    return deals
-
-
-def mrr_by_plan(
-    history: pd.DataFrame, accounts: pd.DataFrame, months: int, *, years_back: int = 0
-) -> pd.DataFrame:
-    """Return total MRR per month (rows) and plan (columns).
-
-    With ``years_back``, the values come from the same months that many years
-    earlier but keep the current window's month index, so they line up with it.
-    """
-    end = history.shape[1] - 12 * years_back
-    window = history.loc[accounts.index].iloc[:, end - months : end]
-    totals = (
-        window.groupby(accounts["plan"]).sum().T.set_axis(history.columns[-months:])
-    )
-    return totals.reindex(columns=PLANS, fill_value=0)
-
-
-def mrr_forecast(monthly: pd.DataFrame, horizon: int = 3) -> pd.DataFrame:
-    """Extend each plan's MRR by its average monthly growth over the last six months."""
-    recent = monthly.iloc[-7:]
-    steps = len(recent) - 1
-    growth = (recent.iloc[-1] / recent.iloc[0].replace(0, np.nan)) ** (1 / steps)
-    growth = growth.fillna(1.0)
-    future = pd.date_range(monthly.index[-1], periods=horizon + 1, freq="MS")[1:]
-    rows = [monthly.iloc[-1] * growth**step for step in range(1, horizon + 1)]
-    return pd.DataFrame(rows, index=future)
-
-
-def bookings_by_month(deals: pd.DataFrame, months: int) -> pd.DataFrame:
-    """Closed-won value per month, projecting the rest of the current month.
-
-    The projection extrapolates the current month's bookings from its pace so far.
-    """
-    won = deals[deals["stage"] == "Closed won"]
-    close_month = pd.to_datetime(won["close_date"]).dt.to_period("M").dt.to_timestamp()
-    index = month_index()[-months:]
-    totals = won["amount"].groupby(close_month).sum().reindex(index, fill_value=0.0)
-    today = pd.Timestamp(date.today())
-    projected = pd.Series(0.0, index=index)
-    projected.iloc[-1] = totals.iloc[-1] * (today.days_in_month / today.day - 1)
-    return pd.DataFrame({"won": totals, "projected": projected})
-
-
-def mrr_movements(
-    history: pd.DataFrame, account_ids: pd.Index, months: int
-) -> dict[str, float]:
-    """Decompose the MRR change over the window into its movement types."""
-    window = history.loc[account_ids].iloc[:, [-months - 1, -1]]
-    before, after = window.iloc[:, 0], window.iloc[:, 1]
-    change = after - before
-    return {
-        "start": float(before.sum()),
-        "new": float(after[before == 0].sum()),
-        "expansion": float(change[(before > 0) & (change > 0)].sum()),
-        "contraction": float(-change[(after > 0) & (change < 0)].sum()),
-        "churn": float(before[(before > 0) & (after == 0)].sum()),
-        "end": float(after.sum()),
-    }
-
-
-def monthly_kpis(
-    history: pd.DataFrame, account_ids: pd.Index, months: int
-) -> pd.DataFrame:
-    """Return per-month ARR, net new MRR, net revenue retention, and churn.
-
-    The rows cover the selected window plus one extra month so every KPI
-    can be compared with the start of the window.
-    """
-    mrr = history.loc[account_ids]
-    total = mrr.sum()
-    previous = mrr.shift(1, axis=1)
-    churned = previous.where((previous > 0) & (mrr == 0), 0).sum()
-    contraction = (previous - mrr).where((mrr > 0) & (mrr < previous), 0).sum()
-    year_ago = mrr.shift(12, axis=1)
-    retained = mrr.where(year_ago > 0, 0).sum()
-    base = year_ago.where(year_ago > 0, 0).sum()
-
-    kpis = pd.DataFrame(
-        {
-            "arr": total * 12,
-            "net_new_mrr": total.diff(),
-            "nrr": (retained / base.replace(0, np.nan)) * 100,
-            "gross_churn": ((churned + contraction) / previous.sum().replace(0, np.nan))
-            * 100,
-            "customers": (mrr > 0).sum(),
-        }
-    )
-    return kpis.iloc[-(months + 1) :]
-
-
-def usage_matrix(usage: pd.DataFrame, regions: tuple[str, ...]) -> pd.DataFrame:
-    """Return sessions per weekday (rows) and UTC hour (columns)."""
-    subset = usage[usage["region"].isin(regions)]
-    return subset.pivot_table(
-        index="weekday", columns="hour", values="sessions", aggfunc="sum"
-    ).reindex(index=WEEKDAYS, columns=range(24), fill_value=0)
-
-
-def accounts_csv(accounts: pd.DataFrame) -> bytes:
-    columns = [
-        "name",
-        "plan",
-        "region",
-        "industry",
-        "mrr",
-        "seats",
-        "health",
-        "status",
-        "owner",
-        "renewal_date",
-    ]
-    return accounts[columns].to_csv().encode()
+def _mock_accounts_df() -> pd.DataFrame:
+    return pd.DataFrame([
+        {"Client": "RDMA Design", "Account Name": "RDMA Design", "Ad Account ID": "act_1782536002300982", "Industry": "Architecture & Design", "All-Time Spend": 148500000, "All-Time Spend (IDR)": 148500000, "Window Spend": 2450000, "Results": 45, "Sisa Budget": 420000, "Sisa Budget (IDR)": 420000, "Daily Budget": 350000, "Daily Budget (IDR)": 350000, "Runway Days": 1.2, "CPR": 54500, "CPR (IDR)": 54500, "CTR": 1.92, "Frequency": 2.8, "Status": "ACTIVE"},
+    ])

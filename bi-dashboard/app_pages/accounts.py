@@ -1,218 +1,202 @@
-"""Accounts: a searchable customer book with a brushable scatter plot.
-
-The cards cross-filter (brushing the scatter plot filters the table), so they
-share one load instead of running as independent fragments. The page still
-paints its layout first: it draws every card's frame, header, and skeleton,
-then loads the book once and fills each card. On reruns, such as typing in the
-search box, each skeleton keeps the previous table mounted until its new
-content arrives, so the tables update in place.
-"""
-
-from datetime import date, timedelta
-
+import streamlit as st
 import pandas as pd
-from streamlit_pivot import st_pivot_table
-from utils import charts, data
-from utils.components import (
-    STATUS_ICONS,
-    account_columns,
-    account_table,
-    card_header,
-    card_menu,
-    open_clicked_account,
-    section_header,
+from utils.data import (
+    fetch_all_accounts_summary,
+    fetch_client_campaigns,
+    fetch_active_creatives,
+    fetch_daily_cpr_trend,
 )
 
-import streamlit as st
-
-CARD_HEIGHT = 340
-TABLE_HEIGHT = 460
-
-# The pivot only handles scalar columns, so list-valued fields such as
-# products and the MRR trend are left out.
-PIVOT_FIELDS = {
-    "name": "Account",
-    "region": "Region",
-    "industry": "Industry",
-    "plan": "Plan",
-    "status": "Status",
-    "owner": "Owner",
-    "customer_since": "Customer since",
-    "renewal_date": "Renewal",
-    "mrr": "MRR",
-    "seats": "Seats",
-    "health": "Health",
-    "nps": "NPS",
+RANGE_OPTIONS = {
+    "3 Hari Terakhir": "last_3d",
+    "7 Hari Terakhir": "last_7d",
+    "14 Hari Terakhir": "last_14d",
+    "28 Hari Terakhir": "last_28d",
+    "30 Hari Terakhir": "last_30d",
+    "All Time (Maximum)": "maximum",
 }
 
+# --- TOP CONTROLS: RENTANG WAKTU + SEARCH + STATUS FILTER ---
+c_range, c_search, c_status = st.columns([1.4, 2.0, 1.1])
 
-@st.dialog("Explore accounts", width="large", icon=":material/pivot_table_chart:")
-def explore_accounts(accounts: pd.DataFrame) -> None:
-    st.caption(
-        f"{len(accounts)} accounts matching the current filters. Drag fields between "
-        "rows, columns, and values, or click a cell to list the accounts behind it."
+with c_range:
+    selected_range_label = st.selectbox(
+        "Rentang Waktu Metrik",
+        options=list(RANGE_OPTIONS.keys()),
+        index=1,  # Default: 7 Hari Terakhir
     )
-    # A named index would show up as an extra pivot field, so drop it.
-    source = accounts[list(PIVOT_FIELDS)].rename(columns=PIVOT_FIELDS)
-    st_pivot_table(
-        source.reset_index(drop=True),
-        key="accounts_pivot",
-        rows=["Region", "Industry"],
-        columns=["Plan"],
-        values=["MRR", "Health"],
-        aggregation={"MRR": "sum", "Health": "avg"},
-        number_format={
-            "MRR": "$,.0f",
-            "Health": ",.0f",
-            "Seats": ",.0f",
-            "NPS": ",.0f",
-        },
-        show_subtotals=True,
-        row_sort={"by": "value", "direction": "desc", "value_field": "MRR"},
-        sorters={"Plan": data.PLANS, "Status": data.STATUSES},
-        filter_fields=["Status", "Owner"],
-        conditional_formatting=[
-            {"type": "data_bars", "apply_to": ["MRR"], "fill": "gradient"}
-        ],
-        export_filename="nimbus_accounts",
-        max_height=520,
+with c_search:
+    search_query = st.text_input(
+        "Cari Klien / Ad Account ID",
+        placeholder="Ketik nama klien (misal: Inspace, RDMA, Interbox)...",
+    )
+with c_status:
+    status_filter = st.selectbox(
+        "Filter Status & Budget",
+        options=["Semua Klien", "Active Only", "Butuh Top-Up (< 3 Hari)"],
     )
 
+date_preset = RANGE_OPTIONS[selected_range_label]
+df = fetch_all_accounts_summary(date_preset=date_preset)
 
-filters = data.current_filters()
+if df.empty:
+    st.warning("Belum ada data akun Meta Ads yang ditemukan. Pastikan token Meta di secrets.toml aktif.")
+    st.stop()
 
-actions = section_header(
-    "Customer book",
-    help="Every account with its plan, revenue, health, and renewal date.",
-    sql="accounts",
+# Filter pencarian & status
+filtered_df = df.copy()
+if search_query.strip():
+    q = search_query.strip().lower()
+    filtered_df = filtered_df[
+        filtered_df["Client"].str.lower().str.contains(q, na=False)
+        | filtered_df["All Ad Account IDs"].str.lower().str.contains(q, na=False)
+    ]
+
+if status_filter == "Active Only":
+    filtered_df = filtered_df[filtered_df["Status"] == "ACTIVE"]
+elif status_filter == "Butuh Top-Up (< 3 Hari)":
+    filtered_df = filtered_df[
+        (filtered_df["Daily Budget"] > 0)
+        & ((filtered_df["Runway Days"] < 3.0) | (filtered_df["Sisa Budget"] < 500000))
+    ]
+
+# --- RINGKASAN KPI SESUAI RENTANG WAKTU ---
+total_window_spend = int(filtered_df["Window Spend"].sum())
+total_results = int(filtered_df["Results"].sum())
+avg_cpr = round(total_window_spend / total_results) if total_results > 0 else 0
+total_sisa_budget = int(filtered_df["Sisa Budget"].sum())
+low_budget_count = int(
+    (
+        (filtered_df["Daily Budget"] > 0)
+        & ((filtered_df["Runway Days"] < 3.0) | (filtered_df["Sisa Budget"] < 500000))
+    ).sum()
 )
 
-with st.container(horizontal=True, vertical_alignment="center"):
-    query = st.text_input(
-        "Search accounts",
-        type="search",
-        placeholder="Search by account, owner, or industry",
-        live=True,
-        label_visibility="collapsed",
-        key="account_search",
-    )
-    statuses = st.pills(
+k1, k2, k3, k4 = st.columns(4)
+k1.metric(f"Total Spend ({selected_range_label})", f"Rp {total_window_spend:,.0f}")
+k2.metric(f"Total Leads / WA ({selected_range_label})", f"{total_results:,}")
+k3.metric("Blended CPR", f"Rp {avg_cpr:,.0f}")
+k4.metric(
+    "Total Sisa Budget",
+    f"Rp {total_sisa_budget:,.0f}",
+    delta=f"{low_budget_count} klien butuh top-up" if low_budget_count > 0 else "Semua runway aman",
+    delta_color="inverse" if low_budget_count > 0 else "normal",
+)
+
+st.divider()
+
+# --- TABEL PERBANDINGAN SEMUA KLIEN ---
+st.subheader(f"Performa Akun Klien ({selected_range_label})")
+
+table_df = filtered_df[
+    [
+        "Client",
+        "All Ad Account IDs",
+        "Window Spend",
+        "Results",
+        "CPR",
+        "CTR",
+        "Sisa Budget",
+        "Daily Budget",
+        "Runway Days",
+        "All-Time Spend",
         "Status",
-        data.STATUSES,
-        selection_mode="multi",
-        default=data.STATUSES[:3],
-        format_func=lambda status: f"{STATUS_ICONS[status]} {status}",
-        key="account_status",
-        label_visibility="collapsed",
-        width="content",
+    ]
+].copy()
+
+st.dataframe(
+    table_df,
+    use_container_width=True,
+    hide_index=True,
+    column_config={
+        "Client": st.column_config.TextColumn("Client (Klien Aktif)", width="medium"),
+        "All Ad Account IDs": st.column_config.TextColumn("Ad Account ID(s)", width="medium"),
+        "Window Spend": st.column_config.NumberColumn(f"Spend ({selected_range_label})", format="Rp %d"),
+        "Results": st.column_config.NumberColumn("Leads / WA"),
+        "CPR": st.column_config.NumberColumn("CPR", format="Rp %d"),
+        "CTR": st.column_config.NumberColumn("CTR (%)", format="%.2f%%"),
+        "Sisa Budget": st.column_config.NumberColumn("Sisa Budget", format="Rp %d"),
+        "Daily Budget": st.column_config.NumberColumn("Daily Budget", format="Rp %d"),
+        "Runway Days": st.column_config.NumberColumn("Runway", format="%.1f hari"),
+        "All-Time Spend": st.column_config.NumberColumn("All-Time Spend", format="Rp %d"),
+        "Status": st.column_config.TextColumn("Status"),
+    },
+)
+
+st.divider()
+
+# --- DEEP-DIVE PER KLIEN (CAMPAIGNS, ACTIVE ADS, & TREND HARIAN) ---
+st.subheader("Detail & Breakdown per Klien")
+
+if not filtered_df.empty:
+    selected_client_name = st.selectbox(
+        "Pilih Klien untuk Lihat Campaign & Active Ads",
+        options=filtered_df["Client"].tolist(),
     )
+    client_row = filtered_df[filtered_df["Client"] == selected_client_name].iloc[0]
+    acct_ids = [a.strip() for a in str(client_row["All Ad Account IDs"]).split(",") if a.strip()]
 
-
-def matching_accounts(accounts: pd.DataFrame) -> pd.DataFrame:
-    """Apply the global filters, the status pills, and the search box."""
-    accounts = data.filter_accounts(accounts, filters)
-    accounts = accounts[accounts["status"].isin(statuses or data.STATUSES)]
-    if query:
-        haystack = (
-            accounts["name"] + " " + accounts["owner"] + " " + accounts["industry"]
+    # Jika klien punya >1 ad account (mis. Inspace Studio, Interbox, Mergath, Arcadia), pilih akun spesifik
+    if len(acct_ids) > 1:
+        selected_acct_id = st.selectbox(
+            f"{selected_client_name} memiliki {len(acct_ids)} Ad Account — pilih akun detail:",
+            options=acct_ids,
         )
-        accounts = accounts[haystack.str.contains(query, case=False, regex=False)]
-    return accounts
+    else:
+        selected_acct_id = acct_ids[0]
 
+    # Info cepat runway & top-up klien terpilih
+    if client_row["Daily Budget"] > 0 and (client_row["Runway Days"] < 3.0 or client_row["Sisa Budget"] < 500000):
+        saran_topup = int(client_row["Daily Budget"] * 7)
+        st.warning(
+            f"⚠️ **{selected_client_name}** butuh top-up! Sisa budget **Rp {client_row['Sisa Budget']:,.0f}** "
+            f"(Runway **{client_row['Runway Days']} hari** dengan daily budget **Rp {client_row['Daily Budget']:,.0f}**). "
+            f"Rekomendasi top-up 7 hari: **Rp {saran_topup:,.0f}**."
+        )
 
-def export_csv() -> bytes:
-    # Called only when the button is clicked, so the button renders before the
-    # data has loaded.
-    accounts, _ = data.load_book()
-    return data.accounts_csv(matching_accounts(accounts))
+    tab_camp, tab_ads, tab_trend = st.tabs(["📊 Breakdown Campaign", "🎨 Active Ads (Iklan Berjalan)", "📈 Trend Harian"])
 
+    with tab_camp:
+        camp_df = fetch_client_campaigns(selected_acct_id, date_preset=date_preset)
+        if camp_df.empty:
+            st.info(f"Tidak ada data campaign untuk {selected_acct_id} pada rentang {selected_range_label}.")
+        else:
+            st.dataframe(
+                camp_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Spend": st.column_config.NumberColumn("Spend", format="Rp %d"),
+                    "CPR": st.column_config.NumberColumn("CPR", format="Rp %d"),
+                    "CTR (%)": st.column_config.NumberColumn("CTR (%)", format="%.2f%%"),
+                },
+            )
 
-actions.download_button(
-    "Export",
-    export_csv,
-    file_name="nimbus_accounts.csv",
-    mime="text/csv",
-    icon=":material/download:",
-    on_click="ignore",
-)
+    with tab_ads:
+        ads_df = fetch_active_creatives(selected_acct_id)
+        if ads_df.empty:
+            st.info(f"Tidak ada iklan yang sedang ACTIVE di {selected_acct_id}.")
+        else:
+            st.dataframe(
+                ads_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Thumbnail": st.column_config.ImageColumn("Preview", width="small"),
+                    "Spend": st.column_config.NumberColumn("Spend (7d)", format="Rp %d"),
+                    "CPR": st.column_config.NumberColumn("CPR (7d)", format="Rp %d"),
+                    "CTR (%)": st.column_config.NumberColumn("CTR (%)", format="%.2f%%"),
+                },
+            )
 
-# Layout first: draw every card's frame, header, and skeleton before loading.
-scatter_col, renewals_col = st.columns([3, 2])
-scatter_card = scatter_col.container(border=True, height="stretch")
-with scatter_card:
-    controls = card_header(
-        "Health vs. revenue",
-        "Bubble size shows seats. Use the select tool to filter the table.",
-        certified=True,
-    )
-    card_menu(controls, "health_scatter")
-
-with renewals_col.container(border=True, height="stretch"):
-    renewals_controls = card_header("Upcoming renewals", "Next 90 days, soonest first")
-    renewals_slot = st.skeleton(height=CARD_HEIGHT)
-
-with st.container(border=True):
-    table_controls = card_header("All accounts", "Sorted by MRR, largest first")
-    table_badge = table_controls.empty()
-    open_pivot = table_controls.button(
-        "Pivot",
-        icon=":material/pivot_table_chart:",
-        help="Explore these accounts in a pivot table",
-    )
-    table_slot = st.skeleton(height=TABLE_HEIGHT)
-
-# The scatter plot loads the book inside its own skeleton, so the loader's
-# spinner text labels it. The other skeletons fill once that load finishes.
-with scatter_card, st.skeleton(height=CARD_HEIGHT):
-    book, _ = data.load_book()
-    accounts = matching_accounts(book)
-    event = st.echarts_chart(
-        charts.health_scatter(accounts),
-        on_select="rerun",
-        # No key: a keyed chart would keep its brush indices when the search
-        # changes the data, so they would point at different accounts.
-        height=CARD_HEIGHT,
-        alt="Account health score against MRR by plan; most revenue sits in healthy accounts",
-    )
-
-# Brush selections come back as indices into each plan's series.
-brushed: list[str] = []
-for group in event.selection.selected:
-    plan_ids = accounts.index[accounts["plan"] == data.PLANS[group["series_index"]]]
-    brushed += [plan_ids[index] for index in group["data_indices"]]
-
-horizon = date.today() + timedelta(days=90)
-renewals = accounts[(accounts["renewal_date"] <= horizon) & (accounts["mrr"] > 0)]
-renewals_controls.badge(f"{len(renewals)} accounts", color="gray")
-renewal_table = account_table(renewals.sort_values("renewal_date"))[
-    ["view", "name", "renewal_date", "mrr"]
-]
-renewals_slot.dataframe(
-    renewal_table,
-    column_config=account_columns(key="renewal_click"),
-    hide_index=True,
-    height=CARD_HEIGHT,
-    alt="Accounts renewing in the next 90 days",
-)
-open_clicked_account(renewal_table, "renewal_click")
-
-table_accounts = accounts.loc[brushed] if brushed else accounts
-if brushed:
-    table_badge.badge(
-        f"Scatter selection · {len(table_accounts)} of {len(accounts)}",
-        icon=":material/select_all:",
-        color="primary",
-    )
-else:
-    table_badge.badge(f"{len(accounts)} accounts", color="gray")
-if open_pivot:
-    explore_accounts(table_accounts)
-table = account_table(table_accounts.sort_values("mrr", ascending=False))
-table_slot.dataframe(
-    table,
-    column_config=account_columns(key="account_click"),
-    hide_index=True,
-    height=TABLE_HEIGHT,
-    alt="All customer accounts",
-)
-open_clicked_account(table, "account_click")
+    with tab_trend:
+        trend_preset = "last_7d" if date_preset == "maximum" else date_preset
+        trend_df = fetch_daily_cpr_trend(selected_acct_id, date_preset=trend_preset)
+        if not trend_df.empty:
+            t1, t2 = st.columns(2)
+            with t1:
+                st.caption(f"Daily Spend ({selected_range_label})")
+                st.bar_chart(trend_df.set_index("Date")["Daily Spend"])
+            with t2:
+                st.caption(f"Daily CPR ({selected_range_label})")
+                st.line_chart(trend_df.set_index("Date")["CPR"])
