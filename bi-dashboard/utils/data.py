@@ -556,5 +556,5 @@ def fetch_content_queue(default_quota: int = 12) -> pd.DataFrame:
 
 def _mock_accounts_df() -> pd.DataFrame:
     return pd.DataFrame([
-        {"Client": "RDMA Design", "Account Name": "RDMA Design", "Ad Account ID": "act_1782536002300982", "Industry": "Architecture & Design", "All-Time Spend": 148500000, "All-Time Spend (IDR)": 148500000, "Window Spend": 2450000, "Results": 45, "Sisa Budget": 420000, "Sisa Budget (IDR)": 420000, "Daily Budget": 350000, "Daily Budget (IDR)": 350000, "Runway Days": 1.2, "CPR": 54500, "CPR (IDR)": 54500, "CTR": 1.92, "Frequency": 2.8, "Status": "ACTIVE"},
+        {"Client": "RDMA Design", "Account Name": "RDMA Design", "Ad Account ID": "act_1782536002300982", "All Ad Account IDs": "act_1782536002300982", "Industry": "Architecture & Design", "All-Time Spend": 148500000, "All-Time Spend (IDR)": 148500000, "Window Spend": 2450000, "Results": 45, "Sisa Budget": 420000, "Sisa Budget (IDR)": 420000, "Daily Budget": 350000, "Daily Budget (IDR)": 350000, "Runway Days": 1.2, "CPR": 54500, "CPR (IDR)": 54500, "CTR": 1.92, "Frequency": 2.8, "Status": "ACTIVE"},
     ])

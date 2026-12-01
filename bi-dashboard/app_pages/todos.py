@@ -62,7 +62,7 @@ if not accounts_df.empty:
             st.write("Tidak ada klien yang membutuhkan top-up saat ini.")
         else:
             topup_view = low_budget_df[
-                ["Client", "Sisa Budget", "Daily Budget", "Runway Days", "CPR", "All Ad Account IDs"]
+                [c for c in ["Client", "Sisa Budget", "Daily Budget", "Runway Days", "CPR", "All Ad Account IDs"] if c in low_budget_df.columns]
             ].copy()
             topup_view["Rekomendasi Top-Up (7 Hari)"] = (topup_view["Daily Budget"] * 7).round(0)
             st.dataframe(
