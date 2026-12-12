@@ -18,15 +18,17 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-        /* Sembunyikan toolbar Deploy & footer bawaan Streamlit */
-        header[data-testid="stHeader"] { background: transparent; }
-        div[data-testid="stToolbar"] { display: none; }
-        #MainMenu { visibility: hidden; }
-        footer { visibility: hidden; }
+        /* Sembunyikan HANYA tombol Deploy & menu titik tiga, biarkan top nav tetap tampil */
+        [data-testid="stAppDeployButton"],
+        [data-testid="stMainMenu"],
+        #MainMenu,
+        footer {
+            display: none !important;
+        }
 
-        /* Rapatkan padding kontainer utama agar lega di HP */
+        /* Rapatkan padding kontainer utama tanpa nabrak top nav */
         .block-container {
-            padding-top: 1rem !important;
+            padding-top: 4rem !important;
             padding-bottom: 2rem !important;
             padding-left: 1rem !important;
             padding-right: 1rem !important;
