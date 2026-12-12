@@ -96,10 +96,7 @@ def fetch_klien_aktif_directory() -> list[dict]:
         seen = set()
         for row in records:
             client_name = str(row.get("client_name", "")).strip()
-            status = str(row.get("status", "active")).strip().lower()
-            if not client_name or "DABARCH" in client_name.upper() or client_name in seen:
-                continue
-            if status and status != "active":
+            if not client_name or client_name in seen:
                 continue
 
             seen.add(client_name)
@@ -121,33 +118,18 @@ def fetch_klien_aktif_directory() -> list[dict]:
 
 
 @st.cache_data(ttl=120)
-def fetch_active_clients() -> list[str]:
-    return [row["Client"] for row in fetch_klien_aktif_directory()]
-
-
-@st.cache_data(ttl=600)
 def discover_client_accounts() -> list[dict]:
     directory = fetch_klien_aktif_directory()
     tokens = get_meta_tokens()
-    if not tokens:
-        return [
-            {
-                "Client": d["Client"],
-                "Ad Account ID": d["Ad Account IDs"][0],
-                "Ad Account IDs": d["Ad Account IDs"],
-                "Industry": d["Industry"],
-            }
-            for d in directory
-            if d.get("Ad Account IDs")
-        ]
 
+    # 1. Tarik semua Ad Account yang bisa diakses oleh semua token Meta
     meta_by_id = {}
     for token in tokens:
         url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/me/adaccounts"
         try:
             res = requests.get(
                 url,
-                params={"fields": "id,name,account_status", "limit": 100, "access_token": token},
+                params={"fields": "id,name,account_status", "limit": 200, "access_token": token},
                 timeout=15,
             ).json()
             if "error" in res:
@@ -155,30 +137,50 @@ def discover_client_accounts() -> list[dict]:
                 continue
             for acct in res.get("data", []):
                 acct_id = acct["id"]
-                meta_name = acct.get("name", "")
-                if "DABARCH" in meta_name.upper() or acct_id in meta_by_id:
-                    continue
-                meta_by_id[acct_id] = {"id": acct_id, "meta_name": meta_name, "_token": token}
+                if acct_id not in meta_by_id:
+                    meta_by_id[acct_id] = {
+                        "id": acct_id,
+                        "meta_name": acct.get("name", acct_id),
+                        "_token": token,
+                    }
         except Exception as e:
             st.warning(f"Account discovery failed: {e}")
 
+    # 2. Masukkan SEMUA klien dari Google Sheets (ada atau tanpa Ad Account ID)
     mapped = []
+    mapped_ad_ids = set()
     for entry in directory:
         acct_ids = entry.get("Ad Account IDs", [])
-        if not acct_ids:
-            continue
+        mapped_ad_ids.update(acct_ids)
         matched_tokens = {aid: meta_by_id[aid]["_token"] for aid in acct_ids if aid in meta_by_id}
-        primary_token = next(iter(matched_tokens.values()), tokens[0])
+        primary_token = next(iter(matched_tokens.values()), tokens[0] if tokens else "")
         mapped.append({
             "Client": entry["Client"],
-            "Ad Account ID": acct_ids[0],
+            "Ad Account ID": acct_ids[0] if acct_ids else "",
             "Ad Account IDs": acct_ids,
             "Industry": entry["Industry"],
             "_token": primary_token,
             "_token_map": matched_tokens,
         })
 
+    # 3. Auto-fetch Ad Account baru dari Meta yang belum terdaftar di Google Sheets
+    for acct_id, info in meta_by_id.items():
+        if acct_id not in mapped_ad_ids:
+            mapped.append({
+                "Client": info["meta_name"],
+                "Ad Account ID": acct_id,
+                "Ad Account IDs": [acct_id],
+                "Industry": "Auto-Discovered Meta",
+                "_token": info["_token"],
+                "_token_map": {acct_id: info["_token"]},
+            })
+
     return mapped
+
+
+@st.cache_data(ttl=120)
+def fetch_active_clients() -> list[str]:
+    return [row["Client"] for row in discover_client_accounts()]
 
 
 def _token_for_account(ad_account_id: str) -> str:
@@ -191,7 +193,7 @@ def _token_for_account(ad_account_id: str) -> str:
     return tokens[0] if tokens else ""
 
 
-@st.cache_data(ttl=600)
+@st.cache_data(ttl=120)
 def fetch_all_accounts_summary(date_preset: str = "last_7d") -> pd.DataFrame:
     if not has_live_meta_credentials():
         return _mock_accounts_df()
@@ -202,8 +204,6 @@ def fetch_all_accounts_summary(date_preset: str = "last_7d") -> pd.DataFrame:
     for client in clients:
         name = client["Client"]
         acct_ids = client.get("Ad Account IDs", [])
-        if not acct_ids:
-            continue
 
         total_all_time = 0.0
         total_sisa = 0.0
@@ -283,6 +283,27 @@ def fetch_all_accounts_summary(date_preset: str = "last_7d") -> pd.DataFrame:
                 pass
 
         if not fetched_any:
+            rows.append({
+                "Client": name,
+                "Account Name": name,
+                "Ad Account ID": acct_ids[0] if acct_ids else "-",
+                "All Ad Account IDs": ", ".join(acct_ids) if acct_ids else "-",
+                "Industry": client["Industry"],
+                "All-Time Spend": 0,
+                "All-Time Spend (IDR)": 0,
+                "Window Spend": 0,
+                "Results": 0,
+                "Sisa Budget": 0,
+                "Sisa Budget (IDR)": 0,
+                "Daily Budget": 0,
+                "Daily Budget (IDR)": 0,
+                "Runway Days": 0.0,
+                "CPR": 0,
+                "CPR (IDR)": 0,
+                "CTR": 0.0,
+                "Frequency": 0.0,
+                "Status": "NO META ADS" if not acct_ids else "NO ACCESS",
+            })
             continue
 
         cpr = (total_window_spend / total_window_results) if total_window_results > 0 else 0
@@ -317,7 +338,7 @@ def fetch_all_accounts_summary(date_preset: str = "last_7d") -> pd.DataFrame:
 
 @st.cache_data(ttl=600)
 def fetch_active_creatives(ad_account_id: str) -> pd.DataFrame:
-    if not has_live_meta_credentials() or not ad_account_id:
+    if not has_live_meta_credentials() or not ad_account_id or ad_account_id == "-":
         return pd.DataFrame()
 
     token = _token_for_account(ad_account_id)
@@ -362,7 +383,7 @@ def fetch_active_creatives(ad_account_id: str) -> pd.DataFrame:
 
 @st.cache_data(ttl=600)
 def fetch_client_campaigns(ad_account_id: str, date_preset: str = "last_7d") -> pd.DataFrame:
-    if not has_live_meta_credentials() or not ad_account_id:
+    if not has_live_meta_credentials() or not ad_account_id or ad_account_id == "-":
         return pd.DataFrame()
 
     token = _token_for_account(ad_account_id)
@@ -402,7 +423,7 @@ def fetch_daily_cpr_trend(ad_account_id: str = None, date_preset: str = "last_7d
         "CPR": [0, 0, 0, 0, 0, 0, 0],
         "CPR (IDR)": [0, 0, 0, 0, 0, 0, 0],
     })
-    if not has_live_meta_credentials() or not ad_account_id:
+    if not has_live_meta_credentials() or not ad_account_id or ad_account_id == "-":
         return fallback_trend
 
     token = _token_for_account(ad_account_id)
