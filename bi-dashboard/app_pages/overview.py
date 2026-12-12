@@ -258,10 +258,19 @@ with tab_q_todo:
     elif open_todos_scoped.empty:
         st.success("Semua task sudah selesai!")
     else:
-        for _, t in open_todos_scoped.iterrows():
-            with st.container(border=True):
-                st.markdown(f"**{t['Task']}**")
-                st.caption(f"Client: **{t['Client']}** • PIC: **{t['Assignee']}** • Due: `{t['Due Date']}` • `{t['Priority']}`")
+        st.dataframe(
+            open_todos_scoped[["Client", "Task", "Assignee", "Priority", "Due Date"]],
+            use_container_width=True,
+            hide_index=True,
+            height=240,
+            column_config={
+                "Client": st.column_config.TextColumn("Client", width="small"),
+                "Task": st.column_config.TextColumn("Task", width="large"),
+                "Assignee": st.column_config.TextColumn("PIC", width="small"),
+                "Priority": st.column_config.TextColumn("Priority", width="small"),
+                "Due Date": st.column_config.TextColumn("Due", width="small"),
+            },
+        )
 
 with tab_q_content:
     content_df = fetch_content_queue()
