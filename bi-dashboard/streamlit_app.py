@@ -78,6 +78,8 @@ page = st.navigation(
         ),
         st.Page("app_pages/accounts.py", title="Accounts", icon=":material/groups:"),
         st.Page("app_pages/todos.py", title="To-Do List", icon=":material/checklist:"),
+        st.Page("app_pages/meetings.py", title="Meetings", icon=":material/calendar_month:"),
+        st.Page("app_pages/content.py", title="Content", icon=":material/auto_awesome:"),
     ],
     position="top",
 )
