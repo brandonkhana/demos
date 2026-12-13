@@ -1,0 +1,43 @@
+{
+  "client": "Fine Time Studio",
+  "output_filename": "Fine_Time_Studio_Carousel_Arsitektur_Performa_v4.zip",
+  "template": "06. Quiet Luxury Arch",
+  "format": "4:5",
+  "brand_kit": {
+    "primary_color": "#121212",
+    "secondary_color": "#F3F2EE",
+    "accent_color": "#4F46E5",
+    "heading_font": "Inter / Editorial Serif",
+    "body_font": "Inter",
+    "tone_of_voice": "Editorial, percaya diri, ringkas, tanpa bahasa klise.",
+    "logo_path": ""
+  },
+  "slides": [
+    {
+      "role": "Cover / Hook",
+      "headline": "Kami tidak percaya arsitektur cuma soal bangunan.",
+      "body": ""
+    },
+    {
+      "role": "Slide Isi",
+      "headline": "Arsitektur Performa.",
+      "body": "Strategi yang mengubah ruang menjadi keunggulan kompetitif bisnis Anda."
+    },
+    {
+      "role": "Slide Isi",
+      "headline": "Ini tentang bisnis.",
+      "body": "Ruang yang memperkuat brand, menarik klien, dan mendorong konversi."
+    },
+    {
+      "role": "CTA Penutup",
+      "headline": "Ini tentang hasil.",
+      "body": "Arsitektur yang memberi nilai sebelum, selama, dan setelah proyek selesai."
+    }
+  ],
+  "assets": [
+    "storage/clients/fine_time_studio/02_raw_assets/9.png",
+    "storage/clients/fine_time_studio/02_raw_assets/10.png",
+    "storage/clients/fine_time_studio/02_raw_assets/11.png",
+    "storage/clients/fine_time_studio/02_raw_assets/12.png"
+  ]
+}

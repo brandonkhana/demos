@@ -1,0 +1,71 @@
+{
+  "client": "Luminux",
+  "brand_kit": {
+    "primary_color": "#121212",
+    "secondary_color": "#efefef",
+    "accent_color": "#5b5a60",
+    "heading_font": "Inter / Editorial Serif",
+    "body_font": "Inter",
+    "tone_of_voice": "Editorial, percaya diri, ringkas, tanpa bahasa klise.",
+    "logo_path": "storage/clients/luminux/01_brand_kit/logo.png"
+  },
+  "raw_assets": [],
+  "items": [
+    {
+      "id": "item_1_13 Dec 2026, 09:08",
+      "title": "Thoughtfully Design",
+      "type": "Single Image",
+      "preset": "05. Editorial Serif Magazine",
+      "format": "9:16",
+      "filename": "Luminux_Feed_Thoughtfully_Design_v1.png",
+      "headline": "Design by Deeper Thoughts",
+      "caption": "lorem ipsum color dot sit amet",
+      "preview_path": "storage/clients/luminux/04_final_ready/Luminux_Feed_Thoughtfully_Design_v1.png",
+      "file_path": "storage/clients/luminux/04_final_ready/Luminux_Feed_Thoughtfully_Design_v1.png",
+      "status": "Ready to Post",
+      "updated_at": "13 Dec 2026, 09:08"
+    },
+    {
+      "id": "item_2_13 Dec 2026, 09:39",
+      "title": "lighting terbaik muncul darisini",
+      "type": "Single Image",
+      "preset": "05. Editorial Serif Magazine",
+      "format": "4:5",
+      "filename": "Luminux_Feed_lighting_terbaik_muncul_darisini_v1.png",
+      "headline": "sering orang bingung lighting harus seperti apa",
+      "caption": "tapi ternyata seperti ini ",
+      "preview_path": "storage/clients/luminux/04_final_ready/Luminux_Feed_lighting_terbaik_muncul_darisini_v1.png",
+      "file_path": "storage/clients/luminux/04_final_ready/Luminux_Feed_lighting_terbaik_muncul_darisini_v1.png",
+      "status": "Ready to Post",
+      "updated_at": "13 Dec 2026, 09:39"
+    },
+    {
+      "id": "item_3_13 Dec 2026, 09:39",
+      "title": "lighting terbaik muncul darisini",
+      "type": "Single Image",
+      "preset": "05. Editorial Serif Magazine",
+      "format": "4:5",
+      "filename": "Luminux_Feed_lighting_terbaik_muncul_darisini_v2.png",
+      "headline": "sering orang bingung lighting harus seperti apa",
+      "caption": "tapi ternyata seperti ini ",
+      "preview_path": "storage/clients/luminux/04_final_ready/Luminux_Feed_lighting_terbaik_muncul_darisini_v2.png",
+      "file_path": "storage/clients/luminux/04_final_ready/Luminux_Feed_lighting_terbaik_muncul_darisini_v2.png",
+      "status": "Ready to Post",
+      "updated_at": "13 Dec 2026, 09:39"
+    },
+    {
+      "id": "car_4_13 Dec 2026, 09:47",
+      "title": "Arsitektur Performa",
+      "type": "Carousel (4 Slides)",
+      "preset": "01. Diagonal Split Editorial",
+      "format": "4:5",
+      "filename": "Luminux_Carousel_Arsitektur_Performa_v1.zip",
+      "caption": "Kami tidak percaya arsitektur cuma soal bangunan.\n\n\nArsitektur Performa.\nStrategi yang mengubah ruang menjadi keunggulan kompetitif bisnis Anda.\n\nIni tentang bisnis.\nRuang yang memperkuat brand, menarik klien, dan mendorong konversi.\n\nIni tentang hasil.\nArsitektur yang memberi nilai sebelum, selama, dan setelah proyek selesai.",
+      "preview_path": "storage/clients/luminux/04_final_ready/Luminux_Carousel_Arsitektur_Performa_v1/slide_01.png",
+      "file_path": "storage/clients/luminux/04_final_ready/Luminux_Carousel_Arsitektur_Performa_v1.zip",
+      "config_json_path": "storage/clients/luminux/03_drafts/Luminux_Carousel_Arsitektur_Performa_v1.json",
+      "status": "Ready to Post",
+      "updated_at": "13 Dec 2026, 09:47"
+    }
+  ]
+}

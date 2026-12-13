@@ -579,3 +579,43 @@ def _mock_accounts_df() -> pd.DataFrame:
     return pd.DataFrame([
         {"Client": "RDMA Design", "Account Name": "RDMA Design", "Ad Account ID": "act_1782536002300982", "All Ad Account IDs": "act_1782536002300982", "Industry": "Architecture & Design", "All-Time Spend": 148500000, "All-Time Spend (IDR)": 148500000, "Window Spend": 2450000, "Results": 45, "Sisa Budget": 420000, "Sisa Budget (IDR)": 420000, "Daily Budget": 350000, "Daily Budget (IDR)": 350000, "Runway Days": 1.2, "CPR": 54500, "CPR (IDR)": 54500, "CTR": 1.92, "Frequency": 2.8, "Status": "ACTIVE"},
     ])
+
+
+@st.cache_data(ttl=120)
+def fetch_meetings() -> pd.DataFrame:
+    expected_cols = ["Client", "Date", "Title", "Attendees", "Summary", "Decisions", "Meet Link", "Status"]
+    if not has_live_sheets_credentials():
+        return pd.DataFrame(columns=expected_cols)
+
+    try:
+        gc = _get_gspread_client()
+        ws = gc.open_by_key(st.secrets["GOOGLE_SHEET_ID"]).worksheet("Meeting & Keputusan")
+        records = ws.get_all_records()
+        if not records:
+            return pd.DataFrame(columns=expected_cols)
+
+        df = pd.DataFrame(records)
+
+        rename_map = {
+            "client": "Client",
+            "meeting_date": "Date",
+            "date": "Date",
+            "title": "Title",
+            "attendees": "Attendees",
+            "summary": "Summary",
+            "decisions": "Decisions",
+            "meet_link": "Meet Link",
+            "status": "Status",
+        }
+        df.columns = [str(c).strip() for c in df.columns]
+        df = df.rename(columns={c: rename_map.get(c.lower(), c) for c in df.columns})
+
+        for col in expected_cols:
+            if col not in df.columns:
+                df[col] = ""
+
+        df = df[expected_cols].fillna("").astype(str)
+        return df.sort_values(by="Date", ascending=False).reset_index(drop=True)
+    except Exception as e:
+        st.warning(f"Gagal membaca tab 'Meeting & Keputusan': {e}")
+        return pd.DataFrame(columns=expected_cols)

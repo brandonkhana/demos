@@ -1,0 +1,40 @@
+{
+  "client": "Fine Time Studio",
+  "output_filename": "Fine_Time_Studio_Carousel_5_Hal_Sebelum_Renovasi_Kantor_v1.zip",
+  "template": "Edukasi Minimalist",
+  "format": "4:5",
+  "brand_kit": {
+    "primary_color": "#121212",
+    "secondary_color": "#F3F2EE",
+    "accent_color": "#4F46E5",
+    "heading_font": "Inter / Editorial Serif",
+    "body_font": "Inter",
+    "tone_of_voice": "Editorial, percaya diri, ringkas, tanpa bahasa klise.",
+    "logo_path": ""
+  },
+  "slides": [
+    {
+      "role": "Cover / Hook",
+      "headline": "5 Hal Sebelum Renovasi Kantor",
+      "body": "Biar budget gak boncos di tengah jalan."
+    },
+    {
+      "role": "Slide Isi",
+      "headline": "1. Tentukan Alur Kerja Tim",
+      "body": "Layout yang salah bikin komunikasi tim lambat dan ruang terasa sempit."
+    },
+    {
+      "role": "Slide Isi",
+      "headline": "2. Hitung Kebutuhan Pencahayaan",
+      "body": "Kombinasi cahaya alami dan lampu kerja meningkatkan fokus hingga 30%."
+    },
+    {
+      "role": "CTA Penutup",
+      "headline": "Mau Audit Layout Ruang Anda?",
+      "body": "DM 'LAYOUT' atau klik link di bio untuk jadwal konsultasi."
+    }
+  ],
+  "assets": [
+    "storage/clients/fine_time_studio/02_raw_assets/1P5A7324-HDR-Pano Medium.jpeg"
+  ]
+}
