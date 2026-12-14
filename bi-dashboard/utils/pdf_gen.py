@@ -557,7 +557,7 @@ def generate_meeting_pdf(
         Dokumen ini disusun dengan bantuan AI dari transkrip meeting dan data live Meta Ads, serta telah direview oleh tim PM Media. Apabila ditemukan kekeliruan atau ketidaksesuaian data, mohon segera informasikan kepada tim PM Media untuk diklarifikasi.
     </div>
 </body>
-</html>
+PDF </html>
 """
     return HTML(string=html_doc).write_pdf()from datetime import datetime, timezone, timedelta
 import html
