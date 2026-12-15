@@ -4,7 +4,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
 
-from pdf_gen import generate_meeting_pdf
+from utils.pdf_gen import generate_meeting_pdf
 
 app = FastAPI()
 API_KEY = os.getenv("PDF_API_KEY", "rahasia-pm-media")
