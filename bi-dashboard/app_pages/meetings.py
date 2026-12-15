@@ -5,10 +5,16 @@ from utils.pdf_gen import generate_meeting_pdf
 clients = fetch_active_clients()
 meetings_df = fetch_meetings()
 
-c1, c2 = st.columns([2, 1.2])
+c1, c2, c3 = st.columns([2, 1.2, 1.2])
 with c1:
     selected_client = st.selectbox("Pilih Klien", ["Semua Klien"] + clients)
 with c2:
+    period_choice = st.selectbox(
+        "Periode Evaluasi PDF",
+        ["Auto (Deteksi dari Meeting)", "Bulanan (30 Hari Terakhir)", "Mingguan (7 Hari Terakhir)", "14 Hari Terakhir", "Bulan Ini"],
+        index=0,
+    )
+with c3:
     status_filter = st.segmented_control("Status", ["All", "Upcoming", "Completed"], default="All")
     if not status_filter:
         status_filter = "All"
@@ -30,9 +36,20 @@ if filtered.empty:
 else:
     for idx, row in filtered.iterrows():
         raw_decisions = [d.strip(" -•") for d in str(row["Decisions"]).splitlines() if d.strip()]
+
+        if period_choice == "Auto (Deteksi dari Meeting)":
+            combined_text = f"{row['Title']} {row['Summary']}".lower()
+            if any(k in combined_text for k in ("bulanan", "monthly", "30 hari", "per bulan")):
+                resolved_period = "Bulanan (30 Hari Terakhir)"
+            else:
+                resolved_period = "7 Hari Terakhir"
+        else:
+            resolved_period = period_choice
+
         meeting_dict = {
             "title": row["Title"],
             "date": row["Date"],
+            "period": resolved_period,
             "attendees": row["Attendees"],
             "summary": row["Summary"],
             "decisions": raw_decisions,
@@ -42,8 +59,8 @@ else:
             left, right = st.columns([3, 1.1])
             with left:
                 badge = "🟢 Upcoming" if row["Status"].lower() == "upcoming" else "⚪ Completed"
-                st.markdown(f"**{row['Title']}**  •  `{row['Client']}`  •  {badge}")
-                st.caption(f"Tanggal: **{row['Date']}**  •  Attendees: {row['Attendees']}")
+                st.markdown(f"**{row['Title']}**  •  `{row['Client']}`  •  {badge}")
+                st.caption(f"Tanggal: **{row['Date']}**  •  Periode: **{resolved_period}**  •  Attendees: {row['Attendees']}")
             with right:
                 if row["Status"].lower() == "upcoming" and str(row["Meet Link"]).startswith("http"):
                     st.link_button("Join Meeting", row["Meet Link"], use_container_width=True)
