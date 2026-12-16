@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 import streamlit as st
 import pandas as pd
@@ -122,38 +123,30 @@ def discover_client_accounts() -> list[dict]:
     directory = fetch_klien_aktif_directory()
     tokens = get_meta_tokens()
 
-    # 1. Tarik semua Ad Account yang bisa diakses oleh semua token Meta
+    # Only call /me/adaccounts when multiple tokens exist to map which token owns which account.
+    # With a single META_SYSTEM_USER_TOKEN, skip /me/adaccounts completely.
     meta_by_id = {}
-    for token in tokens:
-        url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/me/adaccounts"
-        try:
-            res = requests.get(
-                url,
-                params={"fields": "id,name,account_status", "limit": 200, "access_token": token},
-                timeout=15,
-            ).json()
-            if "error" in res:
-                st.error(f"Meta Token Error: {res['error'].get('message')}")
-                continue
-            for acct in res.get("data", []):
-                acct_id = acct["id"]
-                if acct_id not in meta_by_id:
-                    meta_by_id[acct_id] = {
-                        "id": acct_id,
-                        "meta_name": acct.get("name", acct_id),
-                        "_token": token,
-                    }
-        except Exception as e:
-            st.warning(f"Account discovery failed: {e}")
+    if len(tokens) > 1:
+        for token in tokens:
+            url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/me/adaccounts"
+            try:
+                res = requests.get(
+                    url,
+                    params={"fields": "id", "limit": 200, "access_token": token},
+                    timeout=15,
+                ).json()
+                for acct in res.get("data", []):
+                    meta_by_id.setdefault(acct["id"], token)
+            except Exception:
+                pass
 
-    # 2. Masukkan SEMUA klien dari Google Sheets (ada atau tanpa Ad Account ID)
+    # Strictly return only clients listed in the 'Klien Aktif' Google Sheet
     mapped = []
-    mapped_ad_ids = set()
+    default_token = tokens[0] if tokens else ""
     for entry in directory:
         acct_ids = entry.get("Ad Account IDs", [])
-        mapped_ad_ids.update(acct_ids)
-        matched_tokens = {aid: meta_by_id[aid]["_token"] for aid in acct_ids if aid in meta_by_id}
-        primary_token = next(iter(matched_tokens.values()), tokens[0] if tokens else "")
+        matched_tokens = {aid: meta_by_id.get(aid, default_token) for aid in acct_ids}
+        primary_token = next(iter(matched_tokens.values()), default_token)
         mapped.append({
             "Client": entry["Client"],
             "Ad Account ID": acct_ids[0] if acct_ids else "",
@@ -162,18 +155,6 @@ def discover_client_accounts() -> list[dict]:
             "_token": primary_token,
             "_token_map": matched_tokens,
         })
-
-    # 3. Auto-fetch Ad Account baru dari Meta yang belum terdaftar di Google Sheets
-    for acct_id, info in meta_by_id.items():
-        if acct_id not in mapped_ad_ids:
-            mapped.append({
-                "Client": info["meta_name"],
-                "Ad Account ID": acct_id,
-                "Ad Account IDs": [acct_id],
-                "Industry": "Auto-Discovered Meta",
-                "_token": info["_token"],
-                "_token_map": {acct_id: info["_token"]},
-            })
 
     return mapped
 
@@ -193,145 +174,141 @@ def _token_for_account(ad_account_id: str) -> str:
     return tokens[0] if tokens else ""
 
 
+def _fetch_single_client_summary(client: dict, date_preset: str) -> dict:
+    name = client["Client"]
+    acct_ids = client.get("Ad Account IDs", [])
+
+    total_all_time = 0.0
+    total_sisa = 0.0
+    total_daily = 0.0
+    total_window_spend = 0.0
+    total_window_results = 0
+    ctr_values = []
+    freq_values = []
+    any_active = False
+    fetched_any = False
+
+    for acct_id in acct_ids:
+        token = client.get("_token_map", {}).get(acct_id) or client.get("_token") or _token_for_account(acct_id)
+        try:
+            acct_res = requests.get(
+                f"https://graph.facebook.com/{GRAPH_API_VERSION}/{acct_id}",
+                params={
+                    "fields": "name,account_status,balance,spend_cap,amount_spent,currency",
+                    "access_token": token,
+                },
+                timeout=15,
+            ).json()
+
+            if "error" in acct_res:
+                continue
+
+            fetched_any = True
+            divisor = 100 if acct_res.get("currency") == "USD" else 1
+            balance = float(acct_res.get("balance", 0)) / divisor
+            spend_cap = float(acct_res.get("spend_cap", 0)) / divisor
+            amount_spent = float(acct_res.get("amount_spent", 0)) / divisor
+
+            total_all_time += amount_spent
+            total_sisa += max(0.0, spend_cap - amount_spent) if spend_cap > 0 else balance
+            if acct_res.get("account_status", 1) == 1:
+                any_active = True
+
+            camp_res = requests.get(
+                f"https://graph.facebook.com/{GRAPH_API_VERSION}/{acct_id}/campaigns",
+                params={
+                    "fields": "daily_budget",
+                    "effective_status": '["ACTIVE"]',
+                    "access_token": token,
+                },
+                timeout=15,
+            ).json()
+            total_daily += sum(
+                float(c.get("daily_budget", 0)) / divisor
+                for c in camp_res.get("data", [])
+            )
+
+            recent_res = requests.get(
+                f"https://graph.facebook.com/{GRAPH_API_VERSION}/{acct_id}/insights",
+                params={
+                    "date_preset": date_preset,
+                    "fields": "spend,actions,ctr,frequency",
+                    "access_token": token,
+                },
+                timeout=15,
+            ).json()
+            recent_data = recent_res.get("data", [])
+            if recent_data:
+                total_window_spend += float(recent_data[0].get("spend", 0))
+                total_window_results += _extract_results(recent_data[0].get("actions", []))
+                ctr_values.append(float(recent_data[0].get("ctr", 0)))
+                freq_values.append(float(recent_data[0].get("frequency", 0)))
+
+        except Exception:
+            pass
+
+    if not fetched_any:
+        return {
+            "Client": name,
+            "Account Name": name,
+            "Ad Account ID": acct_ids[0] if acct_ids else "-",
+            "All Ad Account IDs": ", ".join(acct_ids) if acct_ids else "-",
+            "Industry": client["Industry"],
+            "All-Time Spend": 0,
+            "All-Time Spend (IDR)": 0,
+            "Window Spend": 0,
+            "Results": 0,
+            "Sisa Budget": 0,
+            "Sisa Budget (IDR)": 0,
+            "Daily Budget": 0,
+            "Daily Budget (IDR)": 0,
+            "Runway Days": 0.0,
+            "CPR": 0,
+            "CPR (IDR)": 0,
+            "CTR": 0.0,
+            "Frequency": 0.0,
+            "Status": "NO META ADS" if not acct_ids else "NO ACCESS",
+        }
+
+    cpr = (total_window_spend / total_window_results) if total_window_results > 0 else 0
+    avg_ctr = (sum(ctr_values) / len(ctr_values)) if ctr_values else 0.0
+    avg_freq = (sum(freq_values) / len(freq_values)) if freq_values else 0.0
+    runway_days = round(total_sisa / total_daily, 1) if total_daily > 0 else 999.0
+
+    return {
+        "Client": name,
+        "Account Name": name,
+        "Ad Account ID": acct_ids[0],
+        "All Ad Account IDs": ", ".join(acct_ids),
+        "Industry": client["Industry"],
+        "All-Time Spend": round(total_all_time),
+        "All-Time Spend (IDR)": round(total_all_time),
+        "Window Spend": round(total_window_spend),
+        "Results": total_window_results,
+        "Sisa Budget": round(total_sisa),
+        "Sisa Budget (IDR)": round(total_sisa),
+        "Daily Budget": round(total_daily),
+        "Daily Budget (IDR)": round(total_daily),
+        "Runway Days": runway_days,
+        "CPR": round(cpr),
+        "CPR (IDR)": round(cpr),
+        "CTR": round(avg_ctr, 2),
+        "Frequency": round(avg_freq, 2),
+        "Status": "ACTIVE" if any_active else "INACTIVE",
+    }
+
+
 @st.cache_data(ttl=120)
 def fetch_all_accounts_summary(date_preset: str = "last_7d") -> pd.DataFrame:
     if not has_live_meta_credentials():
         return _mock_accounts_df()
 
     clients = discover_client_accounts()
-    rows = []
+    if not clients:
+        return _mock_accounts_df()
 
-    for client in clients:
-        name = client["Client"]
-        acct_ids = client.get("Ad Account IDs", [])
-
-        total_all_time = 0.0
-        total_sisa = 0.0
-        total_daily = 0.0
-        total_window_spend = 0.0
-        total_window_results = 0
-        ctr_values = []
-        freq_values = []
-        any_active = False
-        fetched_any = False
-
-        for acct_id in acct_ids:
-            token = _token_for_account(acct_id)
-            try:
-                acct_res = requests.get(
-                    f"https://graph.facebook.com/{GRAPH_API_VERSION}/{acct_id}",
-                    params={
-                        "fields": "name,account_status,balance,spend_cap,amount_spent,currency",
-                        "access_token": token,
-                    },
-                    timeout=15,
-                ).json()
-
-                if "error" in acct_res:
-                    continue
-
-                fetched_any = True
-                divisor = 100 if acct_res.get("currency") == "USD" else 1
-                balance = float(acct_res.get("balance", 0)) / divisor
-                spend_cap = float(acct_res.get("spend_cap", 0)) / divisor
-                amount_spent = float(acct_res.get("amount_spent", 0)) / divisor
-
-                total_sisa += max(0.0, spend_cap - amount_spent) if spend_cap > 0 else balance
-                if acct_res.get("account_status", 1) == 1:
-                    any_active = True
-
-                camp_res = requests.get(
-                    f"https://graph.facebook.com/{GRAPH_API_VERSION}/{acct_id}/campaigns",
-                    params={
-                        "fields": "name,status,daily_budget",
-                        "effective_status": '["ACTIVE"]',
-                        "access_token": token,
-                    },
-                    timeout=15,
-                ).json()
-                total_daily += sum(
-                    float(c.get("daily_budget", 0)) / divisor
-                    for c in camp_res.get("data", [])
-                )
-
-                ins_url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{acct_id}/insights"
-                max_res = requests.get(
-                    ins_url,
-                    params={"date_preset": "maximum", "fields": "spend", "access_token": token},
-                    timeout=15,
-                ).json()
-                max_data = max_res.get("data", [])
-                total_all_time += float(max_data[0].get("spend", amount_spent)) if max_data else amount_spent
-
-                recent_res = requests.get(
-                    ins_url,
-                    params={
-                        "date_preset": date_preset,
-                        "fields": "spend,actions,ctr,frequency",
-                        "access_token": token,
-                    },
-                    timeout=15,
-                ).json()
-                recent_data = recent_res.get("data", [])
-                if recent_data:
-                    total_window_spend += float(recent_data[0].get("spend", 0))
-                    total_window_results += _extract_results(recent_data[0].get("actions", []))
-                    ctr_values.append(float(recent_data[0].get("ctr", 0)))
-                    freq_values.append(float(recent_data[0].get("frequency", 0)))
-
-            except Exception:
-                pass
-
-        if not fetched_any:
-            rows.append({
-                "Client": name,
-                "Account Name": name,
-                "Ad Account ID": acct_ids[0] if acct_ids else "-",
-                "All Ad Account IDs": ", ".join(acct_ids) if acct_ids else "-",
-                "Industry": client["Industry"],
-                "All-Time Spend": 0,
-                "All-Time Spend (IDR)": 0,
-                "Window Spend": 0,
-                "Results": 0,
-                "Sisa Budget": 0,
-                "Sisa Budget (IDR)": 0,
-                "Daily Budget": 0,
-                "Daily Budget (IDR)": 0,
-                "Runway Days": 0.0,
-                "CPR": 0,
-                "CPR (IDR)": 0,
-                "CTR": 0.0,
-                "Frequency": 0.0,
-                "Status": "NO META ADS" if not acct_ids else "NO ACCESS",
-            })
-            continue
-
-        cpr = (total_window_spend / total_window_results) if total_window_results > 0 else 0
-        avg_ctr = (sum(ctr_values) / len(ctr_values)) if ctr_values else 0.0
-        avg_freq = (sum(freq_values) / len(freq_values)) if freq_values else 0.0
-        runway_days = round(total_sisa / total_daily, 1) if total_daily > 0 else 999.0
-
-        rows.append({
-            "Client": name,
-            "Account Name": name,
-            "Ad Account ID": acct_ids[0],
-            "All Ad Account IDs": ", ".join(acct_ids),
-            "Industry": client["Industry"],
-            "All-Time Spend": round(total_all_time),
-            "All-Time Spend (IDR)": round(total_all_time),
-            "Window Spend": round(total_window_spend),
-            "Results": total_window_results,
-            "Sisa Budget": round(total_sisa),
-            "Sisa Budget (IDR)": round(total_sisa),
-            "Daily Budget": round(total_daily),
-            "Daily Budget (IDR)": round(total_daily),
-            "Runway Days": runway_days,
-            "CPR": round(cpr),
-            "CPR (IDR)": round(cpr),
-            "CTR": round(avg_ctr, 2),
-            "Frequency": round(avg_freq, 2),
-            "Status": "ACTIVE" if any_active else "INACTIVE",
-        })
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        rows = list(executor.map(lambda c: _fetch_single_client_summary(c, date_preset), clients))
 
     return pd.DataFrame(rows) if rows else _mock_accounts_df()
 
@@ -475,7 +452,7 @@ def fetch_todo_queue() -> pd.DataFrame:
                 "Client": str(r.get("client", "")).strip(),
                 "Assignee": str(r.get("assignee", "")).strip(),
                 "Task": task_text,
-                "Priority": "High" if "🔴" in task_text else ("Medium" if "🟠" in task_text else "Normal"),
+                "Priority": "High" if "閥" in task_text else ("Medium" if "泛" in task_text else "Normal"),
                 "Created At": str(r.get("created_at", "")).strip(),
                 "Due Date": str(r.get("due_date", "")).strip(),
                 "Done": status_val == "done",
@@ -515,8 +492,8 @@ def append_todo_item(client: str, assignee: str, task: str, priority: str = "Nor
     todo_id = f"TD-{now.strftime('%Y%m%d-%H%M%S')}"
     now_iso = now.isoformat(timespec="milliseconds")
 
-    prefix = "🔴 " if priority == "High" else ("🟠 " if priority == "Medium" else "")
-    formatted_task = task if task.startswith(("🔴", "🟠", "🟡")) else f"{prefix}{task}".strip()
+    prefix = "閥 " if priority == "High" else ("泛 " if priority == "Medium" else "")
+    formatted_task = task if task.startswith(("閥", "泛", "泯")) else f"{prefix}{task}".strip()
 
     sheet.append_row(
         [todo_id, now_iso, client, formatted_task, assignee, "Brandon (Dashboard)", due_date, "open", "Streamlit BI", notes, now_iso],
