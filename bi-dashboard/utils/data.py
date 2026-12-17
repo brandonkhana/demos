@@ -595,4 +595,4 @@ def fetch_meetings() -> pd.DataFrame:
         return df.sort_values(by="Date", ascending=False).reset_index(drop=True)
     except Exception as e:
         st.warning(f"Gagal membaca tab 'Meeting & Keputusan': {e}")
-        return pd.DataFrame(columns=expected_cols)
+        return pd.DataFrame(columns=expected_cols) 
